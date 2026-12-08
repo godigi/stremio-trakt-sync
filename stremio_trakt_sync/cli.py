@@ -117,6 +117,8 @@ def cmd_sync(args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
         force_ratings=args.force_ratings,
         two_way=not args.one_way,
+        use_cache=not args.no_cache,
+        retry_not_found=args.retry_not_found,
         verbose=args.verbose,
     )
     return 0
@@ -147,6 +149,15 @@ def cmd_status(_args: argparse.Namespace) -> int:
         f"Loved = {prefs.get('loved_rating', DEFAULT_LOVED_RATING)}/10"
     )
     print(f"Last sync:   {state.get('last_sync_utc') or 'never'}")
+    failures = int(state.get("consecutive_failures") or 0)
+    if failures > 0:
+        print(f"Last error:  {state.get('last_error')} ({state.get('last_error_utc')}, {failures} consecutive failure(s))")
+    active_nf = sum(
+        1 for exp in (state.get("not_found") or {}).values()
+        if isinstance(exp, (int, float)) and exp > time.time()
+    )
+    if active_nf:
+        print(f"Not-found:   {active_nf} item(s) paused for 30d (use `sync --retry-not-found` to retry)")
     if sched["installed"]:
         state_str = "loaded" if sched["loaded"] else "installed (not loaded)"
         print(f"Daily job:   {state_str} at {sched['schedule_time']} local time")
@@ -201,6 +212,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--force-ratings",
         action="store_true",
         help="Overwrite existing manual Trakt ratings with Stremio Liked/Loved ratings",
+    )
+    p_sync.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Bypass the local Trakt show-progress cache and re-fetch all shows",
+    )
+    p_sync.add_argument(
+        "--retry-not-found",
+        action="store_true",
+        help="Retry items that Trakt previously reported as not found",
     )
     p_sync.add_argument("-v", "--verbose", action="store_true", help="Print detailed item list")
     p_sync.set_defaults(func=cmd_sync)

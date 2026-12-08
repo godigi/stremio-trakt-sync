@@ -17,22 +17,66 @@ def _project_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+def _is_source_checkout(root: Path) -> bool:
+    return (root / "pyproject.toml").exists()
+
+
 def _build_plist(hour: int, minute: int) -> dict:
     python_bin = sys.executable
-    project_root = str(_project_root())
-    return {
+    project_root = _project_root()
+    env_vars = {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"}
+    plist: dict = {
         "Label": LABEL,
         "ProgramArguments": [python_bin, "-m", "stremio_trakt_sync", "sync"],
-        "WorkingDirectory": project_root,
-        "EnvironmentVariables": {
-            "PYTHONPATH": project_root,
-            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-        },
+        "EnvironmentVariables": env_vars,
         "StartCalendarInterval": {"Hour": hour, "Minute": minute},
         "StandardOutPath": str(LOG_PATH),
         "StandardErrorPath": str(LOG_PATH),
         "RunAtLoad": False,
     }
+    if _is_source_checkout(project_root):
+        plist["WorkingDirectory"] = str(project_root)
+        env_vars["PYTHONPATH"] = str(project_root)
+    return plist
+
+
+def trim_log_file(
+    path: Path = LOG_PATH,
+    max_bytes: int = 512 * 1024,
+    keep_bytes: int = 256 * 1024,
+) -> bool:
+    """Keep the launchd log file bounded by trimming old lines when it exceeds max_bytes."""
+    try:
+        if not path.exists() or path.stat().st_size <= max_bytes:
+            return False
+        data = path.read_bytes()
+        tail = data[-keep_bytes:]
+        newline_idx = tail.find(b"\n")
+        if newline_idx != -1 and newline_idx + 1 < len(tail):
+            tail = tail[newline_idx + 1 :]
+        path.write_bytes(tail)
+        return True
+    except OSError:
+        return False
+
+
+def notify_macos(title: str, message: str) -> None:
+    """Display a subtle macOS desktop notification (best-effort, no-op on other OSes)."""
+    if sys.platform != "darwin":
+        return
+    clean_title = title.replace("\\", "\\\\").replace('"', '\\"')
+    clean_msg = message.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")[:200]
+    script = f'display notification "{clean_msg}" with title "{clean_title}"'
+    try:
+        subprocess.run(
+            ["osascript", "-e", script],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except Exception:
+        pass
 
 
 def _gui_domain() -> str:

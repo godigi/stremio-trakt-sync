@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import tempfile
 import unittest
+from pathlib import Path
 
 from stremio_trakt_sync.bitfield import (
     BitField8,
@@ -11,6 +13,8 @@ from stremio_trakt_sync.bitfield import (
     encode_watched_video_ids,
     sort_series_videos,
 )
+from stremio_trakt_sync.config import SyncLockedError, sync_lock
+from stremio_trakt_sync.launchd import trim_log_file
 from stremio_trakt_sync.stremio import (
     MediaId,
     ReactionItem,
@@ -214,6 +218,50 @@ class TestSyncPlan(unittest.TestCase):
             [v["id"] for v in videos],
         )
         self.assertEqual(decoded, ["tt500:1:1", "tt500:1:2", "tt500:1:3"])
+
+    def test_not_found_items_are_skipped_when_ignored(self) -> None:
+        plan = compute_sync_plan(
+            watched_movies=[
+                WatchedMovie(MediaId("imdb", "tt999"), "Unknown Movie"),
+                WatchedMovie(MediaId("imdb", "tt888"), "Known Movie"),
+            ],
+            watched_shows=[
+                WatchedShow(MediaId("imdb", "tt777"), "Show X", {(0, 9), (1, 1)}),
+            ],
+            liked_items=[],
+            loved_items=[],
+            trakt_watched_movies=set(),
+            trakt_watched_shows={},
+            trakt_movie_ratings={},
+            trakt_show_ratings={},
+            ignored_not_found={"movie:imdb:tt999", "episode:imdb:tt777:0:9"},
+        )
+        self.assertEqual([m.media_id.value for m, _ in plan.movies_to_watch], ["tt888"])
+        self.assertEqual(len(plan.shows_to_watch), 1)
+        self.assertEqual(plan.shows_to_watch[0].new_episodes, [(1, 1)])
+        self.assertEqual(plan.skipped_not_found_count, 2)
+
+
+class TestReliabilityHelpers(unittest.TestCase):
+    def test_sync_lock_blocks_concurrent_acquisition(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            lock_path = Path(tmpdir) / "sync.lock"
+            with sync_lock(lock_path):
+                with self.assertRaises(SyncLockedError):
+                    with sync_lock(lock_path):
+                        pass
+
+    def test_trim_log_file_keeps_clean_tail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_path = Path(tmpdir) / "test.log"
+            lines = [f"line {i:04d} payload\n" for i in range(100)]
+            log_path.write_text("".join(lines), encoding="utf-8")
+            trimmed = trim_log_file(log_path, max_bytes=500, keep_bytes=200)
+            self.assertTrue(trimmed)
+            content = log_path.read_text(encoding="utf-8")
+            self.assertLessEqual(len(content), 200)
+            self.assertTrue(content.startswith("line "))
+            self.assertTrue(content.endswith("line 0099 payload\n"))
 
 
 if __name__ == "__main__":

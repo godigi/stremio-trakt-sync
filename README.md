@@ -70,7 +70,10 @@ stremio-trakt-sync sync --one-way
 # Overwrite existing manual Trakt ratings with Stremio Liked/Loved ratings
 stremio-trakt-sync sync --force-ratings
 
-# Show connected accounts, token expiry, last sync, and schedule status
+# Bypass the local Trakt show-progress cache or retry previously not-found items
+stremio-trakt-sync sync --no-cache --retry-not-found
+
+# Show connected accounts, token expiry, last sync, errors, and schedule status
 stremio-trakt-sync status
 ```
 

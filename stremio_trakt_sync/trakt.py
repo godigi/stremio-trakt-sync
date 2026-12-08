@@ -14,7 +14,8 @@ TRAKT_API_BASE = "https://api.trakt.tv"
 TRAKT_AUTH_BASE = "https://auth.trakt.tv"
 TRAKT_API_VERSION = "2"
 TRAKT_REDIRECT_URI = "urn:ietf:wg:oauth:2.0:oob"
-USER_AGENT = "stremio-trakt-sync/1.0"
+USER_AGENT = "stremio-trakt-sync/1.1"
+SHOW_CACHE_TTL_SECONDS = 30 * 86400
 
 
 class TraktError(RuntimeError):
@@ -347,14 +348,17 @@ class TraktClient:
         target_show_keys: set[str] | None = None,
         shows_cache: dict[str, Any] | None = None,
         max_workers: int = 4,
+        use_cache: bool = True,
+        cache_ttl_seconds: int = SHOW_CACHE_TTL_SECONDS,
     ) -> tuple[dict[str, set[tuple[int, int]]], list[TraktWatchedShow], dict[str, Any]]:
-        """Fetch watched shows & episodes from Trakt, using last_updated_at caching.
+        """Fetch watched shows & episodes from Trakt, using last_updated_at + TTL caching.
 
         Returns (watched_by_key, list[TraktWatchedShow], updated_cache).
         """
         items = self.request_paginated("/sync/watched/shows")
-        cache = dict(shows_cache or {})
-        updated_cache = dict(cache)
+        cache = dict(shows_cache or {}) if use_cache else {}
+        updated_cache = dict(shows_cache or {})
+        now_ts = int(time.time())
 
         pending_fetches: list[tuple[TraktWatchedShow, str, Any]] = []
         all_shows: list[TraktWatchedShow] = []
@@ -397,12 +401,19 @@ class TraktClient:
 
             cache_key = keys[0]
             cached = cache.get(cache_key)
-            if (
-                isinstance(cached, dict)
+            cached_at = int(cached.get("cached_at") or 0) if isinstance(cached, dict) else 0
+            cache_fresh = (
+                use_cache
+                and isinstance(cached, dict)
                 and cached.get("last_updated_at") == tw_show.last_updated_at
                 and isinstance(cached.get("episodes"), list)
-            ):
+                and (cached_at == 0 or (now_ts - cached_at) < cache_ttl_seconds)
+            )
+            if cache_fresh:
                 tw_show.episodes = {(int(s), int(e)) for s, e in cached["episodes"]}
+                # Backfill cached_at on entries created by v1.0.0
+                if cached_at == 0:
+                    updated_cache[cache_key] = {**cached, "cached_at": now_ts}
                 continue
 
             lookup_id = trakt_id or ids.get("slug") or imdb_id
@@ -423,6 +434,7 @@ class TraktClient:
                     tw_show.episodes = eps
                     updated_cache[cache_key] = {
                         "last_updated_at": tw_show.last_updated_at,
+                        "cached_at": now_ts,
                         "episodes": sorted([s, e] for s, e in eps),
                     }
 
@@ -470,7 +482,21 @@ class TraktClient:
         shows: list[dict[str, Any]],
     ) -> dict[str, Any]:
         """Batch-add movies and shows/episodes to Trakt watch history."""
-        totals = {"added_movies": 0, "added_episodes": 0, "not_found_movies": 0, "not_found_shows": 0}
+        totals: dict[str, Any] = {
+            "added_movies": 0,
+            "added_episodes": 0,
+            "not_found_movies": 0,
+            "not_found_shows": 0,
+            "not_found_keys": [],
+        }
+
+        def _extract_id_keys(ids: dict[str, Any]) -> list[str]:
+            out: list[str] = []
+            if ids.get("imdb"):
+                out.append(f"imdb:{ids['imdb']}")
+            if ids.get("tmdb") is not None:
+                out.append(f"tmdb:{ids['tmdb']}")
+            return out
 
         # Chunk movies (100 per request)
         for i in range(0, len(movies), 100):
@@ -478,8 +504,12 @@ class TraktClient:
             resp = self.request("POST", "/sync/history", payload={"movies": chunk}) or {}
             added = resp.get("added") or {}
             not_found = resp.get("not_found") or {}
+            nf_movies = not_found.get("movies") or []
             totals["added_movies"] += int(added.get("movies") or 0)
-            totals["not_found_movies"] += len(not_found.get("movies") or [])
+            totals["not_found_movies"] += len(nf_movies)
+            for item in nf_movies:
+                for k in _extract_id_keys(item.get("ids") or {}):
+                    totals["not_found_keys"].append(f"movie:{k}")
             if i + 100 < len(movies):
                 time.sleep(1.0)
 
@@ -489,8 +519,41 @@ class TraktClient:
             resp = self.request("POST", "/sync/history", payload={"shows": chunk}) or {}
             added = resp.get("added") or {}
             not_found = resp.get("not_found") or {}
-            totals["added_episodes"] += int(added.get("episodes") or 0)
-            totals["not_found_shows"] += len(not_found.get("shows") or [])
+            nf_shows = not_found.get("shows") or []
+            added_eps = int(added.get("episodes") or 0)
+            totals["added_episodes"] += added_eps
+            totals["not_found_shows"] += len(nf_shows)
+            for item in nf_shows:
+                show_keys = _extract_id_keys(item.get("ids") or {})
+                seasons = item.get("seasons") or []
+                if seasons:
+                    for season in seasons:
+                        s_num = season.get("number")
+                        if s_num is None:
+                            continue
+                        for ep in season.get("episodes") or []:
+                            e_num = ep.get("number")
+                            if e_num is not None:
+                                for k in show_keys:
+                                    totals["not_found_keys"].append(f"episode:{k}:{int(s_num)}:{int(e_num)}")
+                else:
+                    for k in show_keys:
+                        totals["not_found_keys"].append(f"show:{k}")
+
+            # If Trakt silently rejected all episodes in a small batch without listing them in not_found
+            if added_eps == 0 and not nf_shows:
+                for show_entry in chunk:
+                    show_keys = _extract_id_keys(show_entry.get("ids") or {})
+                    for season in show_entry.get("seasons") or []:
+                        s_num = season.get("number")
+                        if s_num is None:
+                            continue
+                        for ep in season.get("episodes") or []:
+                            e_num = ep.get("number")
+                            if e_num is not None:
+                                for k in show_keys:
+                                    totals["not_found_keys"].append(f"episode:{k}:{int(s_num)}:{int(e_num)}")
+
             if i + 25 < len(shows):
                 time.sleep(1.0)
 

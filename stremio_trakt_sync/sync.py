@@ -5,21 +5,27 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import sys
+import time
 from typing import Any
 
 from .config import (
     DEFAULT_LIKED_RATING,
     DEFAULT_LOVED_RATING,
+    SyncLockedError,
     load_config,
     load_state,
     load_trakt_shows_cache,
     save_config,
     save_state,
     save_trakt_shows_cache,
+    sync_lock,
 )
+from .launchd import notify_macos, trim_log_file
 from .stremio import (
     ReactionItem,
     SeriesMetaCache,
+    StremioError,
     WatchedMovie,
     WatchedShow,
     build_watched_movie_library_item,
@@ -30,7 +36,9 @@ from .stremio import (
     parse_media_id,
     put_library_items,
 )
-from .trakt import TraktClient, TraktWatchedMovie, TraktWatchedShow
+from .trakt import TraktClient, TraktError, TraktWatchedMovie, TraktWatchedShow
+
+NOT_FOUND_TTL_SECONDS = 30 * 86400
 
 
 @dataclass
@@ -73,6 +81,7 @@ class SyncPlan:
     movies_to_rate: list[RatingChange] = field(default_factory=list)
     shows_to_rate: list[RatingChange] = field(default_factory=list)
     preserved_manual_ratings: list[tuple[ReactionItem, int, int]] = field(default_factory=list)
+    skipped_not_found_count: int = 0
     # Trakt -> Stremio (watched history only, additive)
     stremio_movies_to_watch: list[StremioMovieChange] = field(default_factory=list)
     stremio_shows_to_watch: list[StremioShowChange] = field(default_factory=list)
@@ -120,14 +129,19 @@ def compute_sync_plan(
     liked_rating: int = DEFAULT_LIKED_RATING,
     loved_rating: int = DEFAULT_LOVED_RATING,
     force_ratings: bool = False,
+    ignored_not_found: set[str] | None = None,
 ) -> SyncPlan:
     """Compute the additive Stremio -> Trakt sync plan."""
     prev_synced = previously_synced_ratings or {}
+    ignored = ignored_not_found or set()
     plan = SyncPlan()
 
     # 1. Watched movies diff
     for movie in watched_movies:
         if movie.media_id.key() in trakt_watched_movies:
+            continue
+        if f"movie:{movie.media_id.key()}" in ignored:
+            plan.skipped_not_found_count += 1
             continue
         payload: dict[str, Any] = {"ids": movie.media_id.to_trakt_ids()}
         if movie.watched_at:
@@ -136,8 +150,18 @@ def compute_sync_plan(
 
     # 2. Watched episodes diff
     for show in watched_shows:
-        existing_eps = trakt_watched_shows.get(show.media_id.key(), set())
-        missing = sorted(show.episodes - existing_eps)
+        show_key = show.media_id.key()
+        if f"show:{show_key}" in ignored:
+            plan.skipped_not_found_count += 1
+            continue
+        existing_eps = trakt_watched_shows.get(show_key, set())
+        raw_missing = sorted(show.episodes - existing_eps)
+        missing: list[tuple[int, int]] = []
+        for s_num, e_num in raw_missing:
+            if f"episode:{show_key}:{s_num}:{e_num}" in ignored:
+                plan.skipped_not_found_count += 1
+                continue
+            missing.append((s_num, e_num))
         if not missing:
             continue
         by_season: dict[int, list[dict[str, int]]] = defaultdict(list)
@@ -333,10 +357,83 @@ def build_trakt_client(config: dict[str, Any]) -> TraktClient:
     )
 
 
+def _active_not_found_keys(state: dict[str, Any], now_ts: int) -> set[str]:
+    nf = state.get("not_found") or {}
+    return {k for k, exp in nf.items() if isinstance(exp, (int, float)) and exp > now_ts}
+
+
+def _is_auth_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "authkey",
+            "refresh_token",
+            "refresh trakt token",
+            "401",
+            "invalid_grant",
+            "not authenticated",
+            "not configured",
+        )
+    )
+
+
+def _record_failure(exc: Exception) -> None:
+    try:
+        state = load_state()
+        failures = int(state.get("consecutive_failures") or 0) + 1
+        state["consecutive_failures"] = failures
+        state["last_error"] = str(exc)[:400]
+        state["last_error_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        save_state(state)
+
+        # Notify on macOS for auth errors or repeated background failures (not when running interactively)
+        if not sys.stdout.isatty() and (_is_auth_error(exc) or failures >= 3):
+            if _is_auth_error(exc):
+                notify_macos(
+                    "Stremio-Trakt Sync: Auth Needed",
+                    "Authentication expired. Run `stremio-trakt-sync setup` in Terminal.",
+                )
+            else:
+                notify_macos(
+                    f"Stremio-Trakt Sync Failed ({failures}x)",
+                    str(exc),
+                )
+    except Exception:
+        pass
+
+
 def run_sync(
     dry_run: bool = False,
     force_ratings: bool = False,
     two_way: bool = True,
+    use_cache: bool = True,
+    retry_not_found: bool = False,
+    verbose: bool = False,
+) -> dict[str, Any]:
+    trim_log_file()
+    with sync_lock():
+        try:
+            return _run_sync_locked(
+                dry_run=dry_run,
+                force_ratings=force_ratings,
+                two_way=two_way,
+                use_cache=use_cache,
+                retry_not_found=retry_not_found,
+                verbose=verbose,
+            )
+        except Exception as exc:
+            if not dry_run and not isinstance(exc, SyncLockedError):
+                _record_failure(exc)
+            raise
+
+
+def _run_sync_locked(
+    dry_run: bool = False,
+    force_ratings: bool = False,
+    two_way: bool = True,
+    use_cache: bool = True,
+    retry_not_found: bool = False,
     verbose: bool = False,
 ) -> dict[str, Any]:
     config = load_config()
@@ -373,8 +470,15 @@ def run_sync(
     )
 
     print("  Fetching Stremio Liked & Loved catalogs...")
-    liked_items, loved_items = fetch_liked_and_loved(auth_key)
-    print(f"  Stremio reactions: {len(liked_items)} liked, {len(loved_items)} loved")
+    liked_items: list[ReactionItem] = []
+    loved_items: list[ReactionItem] = []
+    likes_available = True
+    try:
+        liked_items, loved_items = fetch_liked_and_loved(auth_key)
+        print(f"  Stremio reactions: {len(liked_items)} liked, {len(loved_items)} loved")
+    except StremioError as exc:
+        likes_available = False
+        print(f"  [warn] Stremio likes.stremio.com unavailable ({exc}); continuing with watch history only.")
 
     print("  Fetching current Trakt history & ratings...")
     trakt = build_trakt_client(config)
@@ -384,10 +488,11 @@ def run_sync(
     trakt_watched_shows, trakt_shows_list, updated_cache = trakt.get_watched_shows_detailed(
         target_show_keys=target_keys,
         shows_cache=shows_cache,
+        use_cache=use_cache,
     )
     if updated_cache != shows_cache:
         save_trakt_shows_cache(updated_cache)
-    trakt_movie_ratings, trakt_show_ratings = trakt.get_ratings()
+    trakt_movie_ratings, trakt_show_ratings = trakt.get_ratings() if likes_available else ({}, {})
     total_trakt_eps = sum(len(s.episodes) for s in trakt_shows_list)
     print(
         f"  Trakt watched:   {len(trakt_movies_list)} movies, "
@@ -395,6 +500,9 @@ def run_sync(
     )
 
     state = load_state()
+    now_ts = int(time.time())
+    ignored_not_found = set() if retry_not_found else _active_not_found_keys(state, now_ts)
+
     plan = compute_sync_plan(
         watched_movies=watched_movies,
         watched_shows=watched_shows,
@@ -408,6 +516,7 @@ def run_sync(
         liked_rating=liked_rating,
         loved_rating=loved_rating,
         force_ratings=force_ratings,
+        ignored_not_found=ignored_not_found,
     )
 
     if two_way:
@@ -434,6 +543,11 @@ def run_sync(
         print(
             f"  ~ Manual Trakt ratings preserved (not overwritten): "
             f"{len(plan.preserved_manual_ratings)}"
+        )
+    if plan.skipped_not_found_count:
+        print(
+            f"  ~ Recently not-found on Trakt (skipped for 30d): "
+            f"{plan.skipped_not_found_count}"
         )
 
     if two_way:
@@ -525,6 +639,7 @@ def run_sync(
         "planned_movie_ratings": len(plan.movies_to_rate),
         "planned_show_ratings": len(plan.shows_to_rate),
         "preserved_manual_ratings": len(plan.preserved_manual_ratings),
+        "skipped_not_found_count": plan.skipped_not_found_count,
         "planned_stremio_movies_watched": len(plan.stremio_movies_to_watch),
         "planned_stremio_episodes_watched": plan.total_stremio_new_episodes,
     }
@@ -532,6 +647,13 @@ def run_sync(
     if dry_run:
         print("\nDry run complete — no changes were written to Trakt or Stremio.")
         return result_summary
+
+    # Prune expired not_found entries
+    nf_state = {
+        k: exp
+        for k, exp in (state.get("not_found") or {}).items()
+        if isinstance(exp, (int, float)) and exp > now_ts
+    }
 
     if not plan.has_changes:
         print("\nEverything is already up to date on both Stremio and Trakt!")
@@ -547,10 +669,14 @@ def run_sync(
                 f"  Trakt history updated: +{hist_res['added_movies']} movies, "
                 f"+{hist_res['added_episodes']} episodes"
             )
-            if hist_res["not_found_movies"] or hist_res["not_found_shows"]:
+            new_nf_keys = hist_res.get("not_found_keys") or []
+            if new_nf_keys:
+                expiry = now_ts + NOT_FOUND_TTL_SECONDS
+                for nf_key in new_nf_keys:
+                    nf_state[nf_key] = expiry
                 print(
-                    f"  [note] Not found on Trakt: {hist_res['not_found_movies']} movies, "
-                    f"{hist_res['not_found_shows']} shows"
+                    f"  [note] {len(new_nf_keys)} item(s) not recognized by Trakt "
+                    f"(will skip retrying for 30 days; use --retry-not-found to force)"
                 )
 
         if plan.movies_to_rate or plan.shows_to_rate:
@@ -582,6 +708,10 @@ def run_sync(
                 f"{len(plan.stremio_shows_to_watch)} shows"
             )
 
+    state["not_found"] = nf_state
+    state["consecutive_failures"] = 0
+    state.pop("last_error", None)
+    state.pop("last_error_utc", None)
     state["last_sync_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     save_state(state)
     print("\nSync complete.")

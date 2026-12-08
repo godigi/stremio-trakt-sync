@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import copy
 import json
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -97,6 +98,7 @@ def _http_json(
     url: str,
     payload: dict[str, Any] | None = None,
     timeout: int = 30,
+    max_retries: int = 3,
 ) -> Any:
     headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
     data: bytes | None = None
@@ -104,15 +106,29 @@ def _http_json(
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
 
-    req = urllib.request.Request(url, data=data, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")[:300]
-        raise StremioError(f"HTTP {exc.code} from {url}: {body}") from exc
-    except urllib.error.URLError as exc:
-        raise StremioError(f"Network error calling {url}: {exc.reason}") from exc
+    for attempt in range(max_retries + 1):
+        req = urllib.request.Request(url, data=data, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")[:300]
+            if exc.code == 429 and attempt < max_retries:
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                delay = float(retry_after) if retry_after and retry_after.isdigit() else (2 ** attempt)
+                time.sleep(min(delay, 20.0))
+                continue
+            if exc.code >= 500 and attempt < max_retries:
+                time.sleep(2 ** attempt)
+                continue
+            raise StremioError(f"HTTP {exc.code} from {url}: {body}") from exc
+        except urllib.error.URLError as exc:
+            if attempt < max_retries:
+                time.sleep(2 ** attempt)
+                continue
+            raise StremioError(f"Network error calling {url}: {exc.reason}") from exc
+
+    raise StremioError(f"Exceeded retries calling {url}")
 
 
 def login(email: str, password: str) -> tuple[str, dict[str, Any]]:
