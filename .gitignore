@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.DS_Store
+.pytest_cache/
+
+# Local credentials & runtime caches (never commit)
+config.json
+state.json
+trakt_shows_cache.json
+*.log

@@ -1,0 +1,230 @@
+"""Command-line interface for stremio-trakt-sync."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import sys
+import time
+from datetime import datetime
+
+from . import __version__
+from .config import (
+    CONFIG_PATH,
+    DEFAULT_LIKED_RATING,
+    DEFAULT_LOVED_RATING,
+    load_config,
+    load_state,
+    save_config,
+)
+from .launchd import LOG_PATH, install_schedule, schedule_status, uninstall_schedule
+from .stremio import StremioError, login as stremio_login, verify_auth_key
+from .sync import build_trakt_client, run_sync
+from .trakt import TraktClient, TraktError
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    config = load_config()
+    config.setdefault("preferences", {})
+    config["preferences"].setdefault("liked_rating", DEFAULT_LIKED_RATING)
+    config["preferences"].setdefault("loved_rating", DEFAULT_LOVED_RATING)
+
+    print("=== Stremio -> Trakt Sync Setup ===\n")
+
+    # --- Step 1: Stremio ---
+    if not args.trakt_only:
+        print("Step 1/2: Stremio Authentication")
+        stremio_auth_key = args.stremio_auth_key
+        stremio_email = None
+
+        if not stremio_auth_key:
+            print("  Choose how to authenticate with Stremio:")
+            print("    1) Email & password (fetches authKey directly; password is NOT saved)")
+            print("    2) Paste existing Stremio authKey (useful for Facebook/Apple login)")
+            choice = input("  Choice [1/2] (default 1): ").strip() or "1"
+
+            if choice == "2":
+                stremio_auth_key = getpass.getpass("  Paste Stremio authKey: ").strip()
+            else:
+                email = input("  Stremio email: ").strip()
+                password = getpass.getpass("  Stremio password: ")
+                stremio_auth_key, user = stremio_login(email, password)
+                stremio_email = user.get("email") or email
+
+        if not stremio_email:
+            user = verify_auth_key(stremio_auth_key)
+            stremio_email = user.get("email") or user.get("fullname") or user.get("_id")
+
+        config["stremio"] = {
+            "auth_key": stremio_auth_key,
+            "account": stremio_email,
+        }
+        save_config(config)
+        print(f"  Connected to Stremio account: {stremio_email}\n")
+
+    # --- Step 2: Trakt ---
+    if not args.stremio_only:
+        print("Step 2/2: Trakt Authentication")
+        existing_trakt = config.get("trakt") or {}
+        client_id = args.trakt_client_id or existing_trakt.get("client_id")
+        client_secret = args.trakt_client_secret or existing_trakt.get("client_secret")
+
+        if not client_id or args.reconfigure_trakt_app:
+            print("  Create a free Trakt app (takes ~1 min):")
+            print("    1. Visit https://developer.trakt.tv/apps")
+            print("    2. Create a new app (Redirect URI: urn:ietf:wg:oauth:2.0:oob)")
+            print("    3. Paste the Client ID below (no Client Secret needed for PKCE apps).\n")
+            client_id = input("  Trakt Client ID: ").strip()
+            secret_input = getpass.getpass("  Trakt Client Secret (leave blank for PKCE apps): ").strip()
+            client_secret = secret_input or None
+
+        trakt = TraktClient(client_id=client_id, client_secret=client_secret)
+        device = trakt.request_device_code()
+        print("\n  Authorize this app on Trakt:")
+        print(f"    1. Open:  {device['verification_url']}")
+        print(f"    2. Enter: {device['user_code']}")
+        print("  Waiting for you to approve on Trakt...")
+
+        tokens = trakt.poll_device_token(
+            device_code=device["device_code"],
+            interval=int(device.get("interval", 5)),
+            expires_in=int(device.get("expires_in", 600)),
+        )
+        settings = trakt.get_user_settings()
+        username = (settings.get("user") or {}).get("username") or "unknown"
+
+        trakt_data = {
+            "client_id": client_id,
+            "access_token": tokens["access_token"],
+            "refresh_token": tokens.get("refresh_token"),
+            "created_at": int(tokens.get("created_at") or time.time()),
+            "expires_in": int(tokens.get("expires_in") or 86400),
+            "username": username,
+        }
+        if client_secret:
+            trakt_data["client_secret"] = client_secret
+        config["trakt"] = trakt_data
+        save_config(config)
+        print(f"  Connected to Trakt account: @{username}\n")
+
+    print(f"Credentials saved securely (mode 0600) to: {CONFIG_PATH}")
+    print("Next step: run `stremio-trakt-sync sync --dry-run` to preview what will sync.")
+    return 0
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    run_sync(
+        dry_run=args.dry_run,
+        force_ratings=args.force_ratings,
+        two_way=not args.one_way,
+        verbose=args.verbose,
+    )
+    return 0
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    config = load_config()
+    state = load_state()
+    sched = schedule_status()
+
+    stremio_cfg = config.get("stremio") or {}
+    trakt_cfg = config.get("trakt") or {}
+    prefs = config.get("preferences") or {}
+
+    print(f"stremio-trakt-sync v{__version__}")
+    print(f"Config path: {CONFIG_PATH}")
+    print(f"Stremio:     {stremio_cfg.get('account') or 'not configured'}")
+
+    if trakt_cfg.get("access_token"):
+        exp_ts = int(trakt_cfg.get("created_at") or 0) + int(trakt_cfg.get("expires_in") or 0)
+        exp_str = datetime.fromtimestamp(exp_ts).strftime("%Y-%m-%d %H:%M") if exp_ts else "unknown"
+        print(f"Trakt:       @{trakt_cfg.get('username') or 'configured'} (token auto-refreshes; current expires {exp_str})")
+    else:
+        print("Trakt:       not configured")
+
+    print(
+        f"Ratings map: Liked = {prefs.get('liked_rating', DEFAULT_LIKED_RATING)}/10, "
+        f"Loved = {prefs.get('loved_rating', DEFAULT_LOVED_RATING)}/10"
+    )
+    print(f"Last sync:   {state.get('last_sync_utc') or 'never'}")
+    if sched["installed"]:
+        state_str = "loaded" if sched["loaded"] else "installed (not loaded)"
+        print(f"Daily job:   {state_str} at {sched['schedule_time']} local time")
+        print(f"Log file:    {sched['log_path']}")
+    else:
+        print("Daily job:   not installed (run `stremio-trakt-sync schedule install`)")
+    return 0
+
+
+def cmd_schedule(args: argparse.Namespace) -> int:
+    if args.action == "install":
+        plist = install_schedule(hour=args.hour, minute=args.minute)
+        print(f"Installed daily launchd job at {args.hour:02d}:{args.minute:02d} local time.")
+        print(f"  Plist: {plist}")
+        print(f"  Logs:  {LOG_PATH}")
+        return 0
+    if args.action == "uninstall":
+        removed = uninstall_schedule()
+        print("Uninstalled daily launchd job." if removed else "No launchd job was installed.")
+        return 0
+    sched = schedule_status()
+    for k, v in sched.items():
+        print(f"{k}: {v}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="stremio-trakt-sync",
+        description="Sync Stremio watched history and Liked/Loved items to Trakt (additive).",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_setup = sub.add_parser("setup", help="Authenticate Stremio and Trakt accounts")
+    p_setup.add_argument("--stremio-only", action="store_true", help="Only configure Stremio")
+    p_setup.add_argument("--trakt-only", action="store_true", help="Only configure Trakt")
+    p_setup.add_argument("--stremio-auth-key", help="Provide Stremio authKey non-interactively")
+    p_setup.add_argument("--trakt-client-id", help="Provide Trakt Client ID")
+    p_setup.add_argument("--trakt-client-secret", help="Provide Trakt Client Secret")
+    p_setup.add_argument("--reconfigure-trakt-app", action="store_true", help="Re-enter Trakt Client ID/Secret")
+    p_setup.set_defaults(func=cmd_setup)
+
+    p_sync = sub.add_parser("sync", help="Sync watched history (2-way) and Liked/Loved ratings to Trakt")
+    p_sync.add_argument("--dry-run", action="store_true", help="Preview changes without modifying Trakt or Stremio")
+    p_sync.add_argument(
+        "--one-way",
+        action="store_true",
+        help="Only sync Stremio -> Trakt (skip Trakt -> Stremio watched history sync)",
+    )
+    p_sync.add_argument(
+        "--force-ratings",
+        action="store_true",
+        help="Overwrite existing manual Trakt ratings with Stremio Liked/Loved ratings",
+    )
+    p_sync.add_argument("-v", "--verbose", action="store_true", help="Print detailed item list")
+    p_sync.set_defaults(func=cmd_sync)
+
+    p_status = sub.add_parser("status", help="Show connection and schedule status")
+    p_status.set_defaults(func=cmd_status)
+
+    p_sched = sub.add_parser("schedule", help="Manage the daily macOS launchd background job")
+    p_sched.add_argument("action", choices=["install", "uninstall", "status"])
+    p_sched.add_argument("--hour", type=int, default=4, help="Hour of day (0-23, default 4)")
+    p_sched.add_argument("--minute", type=int, default=0, help="Minute of hour (0-59, default 0)")
+    p_sched.set_defaults(func=cmd_schedule)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except (StremioError, TraktError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nCancelled.", file=sys.stderr)
+        return 130

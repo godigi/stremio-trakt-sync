@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stremio-trakt-sync"
+version = "1.0.0"
+description = "Additive 2-way watch history sync (Stremio <-> Trakt) and Stremio Liked/Loved -> Trakt ratings sync."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [{ name = "Brian Freeman" }]
+keywords = ["stremio", "trakt", "sync", "scrobble", "movies", "tv"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Video",
+]
+
+[project.urls]
+Homepage = "https://github.com/godigi/stremio-trakt-sync"
+Repository = "https://github.com/godigi/stremio-trakt-sync"
+Issues = "https://github.com/godigi/stremio-trakt-sync/issues"
+
+[project.scripts]
+stremio-trakt-sync = "stremio_trakt_sync.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["stremio_trakt_sync*"]
