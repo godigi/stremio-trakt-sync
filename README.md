@@ -75,6 +75,9 @@ stremio-trakt-sync sync --no-cache --retry-not-found
 
 # Show connected accounts, token expiry, last sync, errors, and schedule status
 stremio-trakt-sync status
+
+# Run live health checks against Stremio, Likes, Cinemeta, Trakt, and schedule
+stremio-trakt-sync doctor
 ```
 
 ## Automatic Daily Sync

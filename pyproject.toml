@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stremio-trakt-sync"
-version = "1.1.0"
+version = "1.2.0"
 description = "Additive 2-way watch history sync (Stremio <-> Trakt) and Stremio Liked/Loved -> Trakt ratings sync."
 readme = "README.md"
 license = "MIT"

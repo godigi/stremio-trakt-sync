@@ -130,10 +130,12 @@ def compute_sync_plan(
     loved_rating: int = DEFAULT_LOVED_RATING,
     force_ratings: bool = False,
     ignored_not_found: set[str] | None = None,
+    skipped_show_keys: set[str] | None = None,
 ) -> SyncPlan:
     """Compute the additive Stremio -> Trakt sync plan."""
     prev_synced = previously_synced_ratings or {}
     ignored = ignored_not_found or set()
+    skipped_shows = skipped_show_keys or set()
     plan = SyncPlan()
 
     # 1. Watched movies diff
@@ -151,6 +153,8 @@ def compute_sync_plan(
     # 2. Watched episodes diff
     for show in watched_shows:
         show_key = show.media_id.key()
+        if show_key in skipped_shows:
+            continue
         if f"show:{show_key}" in ignored:
             plan.skipped_not_found_count += 1
             continue
@@ -189,6 +193,9 @@ def compute_sync_plan(
     for (media_type, media_key), (item, target) in sorted(
         desired_ratings.items(), key=lambda kv: (kv[0][0], kv[1][0].title.lower())
     ):
+        if f"rating:{media_type}:{media_key}" in ignored:
+            plan.skipped_not_found_count += 1
+            continue
         existing_map = trakt_movie_ratings if media_type == "movie" else trakt_show_ratings
         existing = existing_map.get(media_key)
         if existing == target:
@@ -285,7 +292,7 @@ def populate_trakt_to_stremio_plan(
     candidate_shows: list[tuple[TraktWatchedShow, dict[str, Any] | None, str]] = []
     seen_show_ids: set[str] = set()
     for ts in sorted(trakt_shows, key=lambda s: s.title.lower()):
-        if not ts.episodes:
+        if ts.fetch_failed or not ts.episodes:
             continue
         keys = ts.keys()
         stremio_eps: set[tuple[int, int]] = set()
@@ -403,12 +410,41 @@ def _record_failure(exc: Exception) -> None:
         pass
 
 
+def check_empty_anomaly(
+    last_counts: dict[str, Any] | None,
+    stremio_movies: int,
+    stremio_shows: int,
+    trakt_movies: int,
+    trakt_shows: int,
+    allow_empty: bool = False,
+) -> None:
+    """Abort if a previously populated account suddenly returns 0 watched items (API breakage guard)."""
+    if allow_empty or not isinstance(last_counts, dict):
+        return
+    prev_stremio = int(last_counts.get("stremio_movies") or 0) + int(last_counts.get("stremio_shows") or 0)
+    prev_trakt = int(last_counts.get("trakt_movies") or 0) + int(last_counts.get("trakt_shows") or 0)
+
+    if prev_stremio >= 5 and (stremio_movies + stremio_shows) == 0:
+        raise RuntimeError(
+            f"Safety stop: Stremio returned 0 watched items (previously had "
+            f"{last_counts.get('stremio_movies', 0)} movies, {last_counts.get('stremio_shows', 0)} shows). "
+            "Possible API outage or schema change; pass --allow-empty if intentional."
+        )
+    if prev_trakt >= 5 and (trakt_movies + trakt_shows) == 0:
+        raise RuntimeError(
+            f"Safety stop: Trakt returned 0 watched items (previously had "
+            f"{last_counts.get('trakt_movies', 0)} movies, {last_counts.get('trakt_shows', 0)} shows). "
+            "Possible API outage or schema change; pass --allow-empty if intentional."
+        )
+
+
 def run_sync(
     dry_run: bool = False,
     force_ratings: bool = False,
     two_way: bool = True,
     use_cache: bool = True,
     retry_not_found: bool = False,
+    allow_empty: bool = False,
     verbose: bool = False,
 ) -> dict[str, Any]:
     trim_log_file()
@@ -420,6 +456,7 @@ def run_sync(
                 two_way=two_way,
                 use_cache=use_cache,
                 retry_not_found=retry_not_found,
+                allow_empty=allow_empty,
                 verbose=verbose,
             )
         except Exception as exc:
@@ -434,6 +471,7 @@ def _run_sync_locked(
     two_way: bool = True,
     use_cache: bool = True,
     retry_not_found: bool = False,
+    allow_empty: bool = False,
     verbose: bool = False,
 ) -> dict[str, Any]:
     config = load_config()
@@ -499,7 +537,26 @@ def _run_sync_locked(
         f"{total_trakt_eps} episodes across {len(trakt_shows_list)} shows"
     )
 
+    failed_trakt_shows = [s for s in trakt_shows_list if s.fetch_failed]
+    failed_show_keys: set[str] = set()
+    if failed_trakt_shows:
+        for s in failed_trakt_shows:
+            failed_show_keys.update(s.keys())
+        print(
+            f"  [warn] Skipped {len(failed_trakt_shows)} show(s) whose Trakt progress failed to load; "
+            "will retry on next sync."
+        )
+
     state = load_state()
+    check_empty_anomaly(
+        last_counts=state.get("last_counts"),
+        stremio_movies=len(watched_movies),
+        stremio_shows=len(watched_shows),
+        trakt_movies=len(trakt_movies_list),
+        trakt_shows=len(trakt_shows_list),
+        allow_empty=allow_empty,
+    )
+
     now_ts = int(time.time())
     ignored_not_found = set() if retry_not_found else _active_not_found_keys(state, now_ts)
 
@@ -517,6 +574,7 @@ def _run_sync_locked(
         loved_rating=loved_rating,
         force_ratings=force_ratings,
         ignored_not_found=ignored_not_found,
+        skipped_show_keys=failed_show_keys,
     )
 
     if two_way:
@@ -690,10 +748,17 @@ def _run_sync_locked(
                 f"  Trakt ratings updated: +{rate_res['added_movies']} movies, "
                 f"+{rate_res['added_shows']} shows"
             )
+            rating_nf = rate_res.get("not_found_keys") or []
+            if rating_nf:
+                expiry = now_ts + NOT_FOUND_TTL_SECONDS
+                for nf_key in rating_nf:
+                    nf_state[nf_key] = expiry
+            rating_nf_set = set(rating_nf)
             synced_ratings = state.setdefault("synced_ratings", {})
             for change in plan.movies_to_rate + plan.shows_to_rate:
                 key = _state_rating_key(change.item.media_type, change.item.media_id.key())
-                synced_ratings[key] = change.target_rating
+                if f"rating:{key}" not in rating_nf_set:
+                    synced_ratings[key] = change.target_rating
 
         if two_way and plan.has_stremio_changes:
             print("  Pushing Trakt watch history to Stremio...")
@@ -709,6 +774,12 @@ def _run_sync_locked(
             )
 
     state["not_found"] = nf_state
+    state["last_counts"] = {
+        "stremio_movies": len(watched_movies),
+        "stremio_shows": len(watched_shows),
+        "trakt_movies": len(trakt_movies_list),
+        "trakt_shows": len(trakt_shows_list),
+    }
     state["consecutive_failures"] = 0
     state.pop("last_error", None)
     state.pop("last_error_utc", None)

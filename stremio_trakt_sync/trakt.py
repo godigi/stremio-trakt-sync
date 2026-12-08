@@ -5,17 +5,30 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 import json
+import threading
 import time
 import urllib.error
 import urllib.request
 from typing import Any, Callable
 
+from . import __version__
+
 TRAKT_API_BASE = "https://api.trakt.tv"
 TRAKT_AUTH_BASE = "https://auth.trakt.tv"
 TRAKT_API_VERSION = "2"
 TRAKT_REDIRECT_URI = "urn:ietf:wg:oauth:2.0:oob"
-USER_AGENT = "stremio-trakt-sync/1.1"
+USER_AGENT = f"stremio-trakt-sync/{__version__}"
 SHOW_CACHE_TTL_SECONDS = 30 * 86400
+MAX_PAGINATED_PAGES = 500
+
+
+def _safe_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (ValueError, TypeError):
+        return None
 
 
 class TraktError(RuntimeError):
@@ -54,6 +67,7 @@ class TraktWatchedShow:
     last_watched_at: str | None = None
     last_updated_at: str | None = None
     episodes: set[tuple[int, int]] = field(default_factory=set)
+    fetch_failed: bool = False
 
     def keys(self) -> list[str]:
         out: list[str] = []
@@ -89,6 +103,7 @@ class TraktClient:
         self.created_at = created_at or 0
         self.expires_in = expires_in or 0
         self.on_token_update = on_token_update
+        self._token_lock = threading.Lock()
 
     def _headers(self, authenticated: bool = True) -> dict[str, str]:
         headers = {
@@ -123,9 +138,20 @@ class TraktClient:
             )
             try:
                 with urllib.request.urlopen(req, timeout=45) as resp:
-                    raw = resp.read().decode("utf-8")
+                    raw = resp.read().decode("utf-8", errors="replace")
                     hdrs = {k.lower(): v for k, v in resp.headers.items()}
-                    return resp.status, (json.loads(raw) if raw.strip() else None), hdrs
+                    if not raw.strip():
+                        return resp.status, None, hdrs
+                    try:
+                        return resp.status, json.loads(raw), hdrs
+                    except json.JSONDecodeError as exc:
+                        if attempt < max_retries:
+                            time.sleep(2 ** attempt)
+                            continue
+                        snippet = raw.strip().replace("\n", " ")[:160]
+                        raise TraktError(
+                            f"Non-JSON response from Trakt {path}: {snippet!r}"
+                        ) from exc
             except urllib.error.HTTPError as exc:
                 raw = exc.read().decode("utf-8", errors="replace")
                 hdrs = {k.lower(): v for k, v in exc.headers.items()}
@@ -142,11 +168,12 @@ class TraktClient:
                 except json.JSONDecodeError:
                     parsed = raw
                 return exc.code, parsed, hdrs
-            except urllib.error.URLError as exc:
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 if attempt < max_retries:
                     time.sleep(2 ** attempt)
                     continue
-                raise TraktError(f"Network error calling Trakt {path}: {exc.reason}") from exc
+                reason = getattr(exc, "reason", str(exc))
+                raise TraktError(f"Network error calling Trakt {path}: {reason}") from exc
 
         raise TraktError(f"Exceeded retries calling Trakt {path}")
 
@@ -244,11 +271,18 @@ class TraktClient:
         return body
 
     def ensure_valid_token(self) -> None:
-        if not self.access_token:
-            raise TraktError("Trakt is not authenticated; run `stremio-trakt-sync setup`.")
-        # Refresh 5 minutes before expiry (Trakt access tokens expire every 24h)
-        if self.expires_in and time.time() >= (self.created_at + self.expires_in - 300):
-            self.refresh_access_token()
+        with self._token_lock:
+            if not self.access_token:
+                raise TraktError("Trakt is not authenticated; run `stremio-trakt-sync setup`.")
+            # Refresh 5 minutes before expiry (Trakt access tokens rotate on refresh)
+            if self.expires_in and time.time() >= (self.created_at + self.expires_in - 300):
+                self.refresh_access_token()
+
+    def _refresh_if_still_stale(self, stale_access_token: str | None) -> None:
+        """Thread-safe refresh after a 401: skips refresh if another thread already rotated it."""
+        with self._token_lock:
+            if self.access_token == stale_access_token and self.refresh_token:
+                self.refresh_access_token()
 
     def request_with_headers(
         self,
@@ -257,9 +291,10 @@ class TraktClient:
         payload: dict[str, Any] | None = None,
     ) -> tuple[Any, dict[str, str]]:
         self.ensure_valid_token()
+        used_token = self.access_token
         status, body, hdrs = self._raw_request(method, path, payload=payload, authenticated=True)
         if status == 401 and self.refresh_token:
-            self.refresh_access_token()
+            self._refresh_if_still_stale(used_token)
             status, body, hdrs = self._raw_request(method, path, payload=payload, authenticated=True)
         if status not in (200, 201, 204):
             raise TraktError(f"Trakt API {method} {path} failed (HTTP {status}): {body}")
@@ -275,13 +310,17 @@ class TraktClient:
         return body
 
     def request_paginated(self, path: str, limit: int = 100) -> list[Any]:
-        """Fetch all pages of a paginated Trakt GET endpoint."""
+        """Fetch all pages of a paginated Trakt GET endpoint with schema & loop guards."""
         results: list[Any] = []
         page = 1
         sep = "&" if "?" in path else "?"
-        while True:
+        while page <= MAX_PAGINATED_PAGES:
             body, hdrs = self.request_with_headers("GET", f"{path}{sep}page={page}&limit={limit}")
-            if not isinstance(body, list) or not body:
+            if not isinstance(body, list):
+                raise TraktError(
+                    f"Unexpected Trakt response format for {path} (expected list, got {type(body).__name__})."
+                )
+            if not body:
                 break
             results.extend(body)
             page_count_str = hdrs.get("x-pagination-page-count")
@@ -302,10 +341,16 @@ class TraktClient:
         keys: set[str] = set()
         detailed: list[TraktWatchedMovie] = []
         for entry in items:
+            if not isinstance(entry, dict):
+                continue
             movie = entry.get("movie") or {}
+            if not isinstance(movie, dict):
+                continue
             ids = movie.get("ids") or {}
-            imdb_id = ids.get("imdb") or None
-            tmdb_id = int(ids["tmdb"]) if ids.get("tmdb") is not None else None
+            if not isinstance(ids, dict):
+                continue
+            imdb_id = ids.get("imdb") if isinstance(ids.get("imdb"), str) and ids.get("imdb") else None
+            tmdb_id = _safe_int(ids.get("tmdb"))
             if imdb_id:
                 keys.add(f"imdb:{imdb_id}")
             if tmdb_id is not None:
@@ -326,21 +371,32 @@ class TraktClient:
         keys, _ = self.get_watched_movies_detailed()
         return keys
 
-    def _fetch_show_progress_episodes(self, lookup_id: Any) -> set[tuple[int, int]]:
-        eps: set[tuple[int, int]] = set()
+    def _fetch_show_progress_episodes(self, lookup_id: Any) -> set[tuple[int, int]] | None:
+        """Fetch completed (season, episode) pairs for a show, or None on API failure."""
         try:
-            prog = self.request("GET", f"/shows/{lookup_id}/progress/watched?specials=true") or {}
-            seasons = prog.get("seasons") or []
+            prog = self.request("GET", f"/shows/{lookup_id}/progress/watched?specials=true")
         except TraktError:
-            seasons = []
+            return None
+        if not isinstance(prog, dict):
+            return None
+        seasons = prog.get("seasons")
+        if seasons is None:
+            return set()
+        if not isinstance(seasons, list):
+            return None
+        eps: set[tuple[int, int]] = set()
         for season in seasons:
-            s_num = season.get("number")
+            if not isinstance(season, dict):
+                continue
+            s_num = _safe_int(season.get("number"))
             if s_num is None:
                 continue
             for ep in season.get("episodes") or []:
-                e_num = ep.get("number")
+                if not isinstance(ep, dict):
+                    continue
+                e_num = _safe_int(ep.get("number"))
                 if e_num is not None and ep.get("completed", True):
-                    eps.add((int(s_num), int(e_num)))
+                    eps.add((s_num, e_num))
         return eps
 
     def get_watched_shows_detailed(
@@ -354,6 +410,7 @@ class TraktClient:
         """Fetch watched shows & episodes from Trakt, using last_updated_at + TTL caching.
 
         Returns (watched_by_key, list[TraktWatchedShow], updated_cache).
+        Shows whose progress request fails are marked `fetch_failed=True` and NOT cached as empty.
         """
         items = self.request_paginated("/sync/watched/shows")
         cache = dict(shows_cache or {}) if use_cache else {}
@@ -364,11 +421,17 @@ class TraktClient:
         all_shows: list[TraktWatchedShow] = []
 
         for entry in items:
+            if not isinstance(entry, dict):
+                continue
             show = entry.get("show") or {}
+            if not isinstance(show, dict):
+                continue
             ids = show.get("ids") or {}
-            imdb_id = ids.get("imdb") or None
-            tmdb_id = int(ids["tmdb"]) if ids.get("tmdb") is not None else None
-            trakt_id = int(ids["trakt"]) if ids.get("trakt") is not None else None
+            if not isinstance(ids, dict):
+                continue
+            imdb_id = ids.get("imdb") if isinstance(ids.get("imdb"), str) and ids.get("imdb") else None
+            tmdb_id = _safe_int(ids.get("tmdb"))
+            trakt_id = _safe_int(ids.get("trakt"))
 
             tw_show = TraktWatchedShow(
                 imdb_id=imdb_id,
@@ -388,20 +451,24 @@ class TraktClient:
 
             # Inline seasons if provided by Trakt
             inline_seasons = entry.get("seasons")
-            if inline_seasons is not None:
+            if isinstance(inline_seasons, list):
                 for season in inline_seasons:
-                    s_num = season.get("number")
+                    if not isinstance(season, dict):
+                        continue
+                    s_num = _safe_int(season.get("number"))
                     if s_num is None:
                         continue
                     for ep in season.get("episodes") or []:
-                        e_num = ep.get("number")
+                        if not isinstance(ep, dict):
+                            continue
+                        e_num = _safe_int(ep.get("number"))
                         if e_num is not None and ep.get("completed", True):
-                            tw_show.episodes.add((int(s_num), int(e_num)))
+                            tw_show.episodes.add((s_num, e_num))
                 continue
 
             cache_key = keys[0]
             cached = cache.get(cache_key)
-            cached_at = int(cached.get("cached_at") or 0) if isinstance(cached, dict) else 0
+            cached_at = (_safe_int(cached.get("cached_at")) or 0) if isinstance(cached, dict) else 0
             cache_fresh = (
                 use_cache
                 and isinstance(cached, dict)
@@ -410,8 +477,13 @@ class TraktClient:
                 and (cached_at == 0 or (now_ts - cached_at) < cache_ttl_seconds)
             )
             if cache_fresh:
-                tw_show.episodes = {(int(s), int(e)) for s, e in cached["episodes"]}
-                # Backfill cached_at on entries created by v1.0.0
+                parsed_eps: set[tuple[int, int]] = set()
+                for pair in cached["episodes"]:
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                        s_i, e_i = _safe_int(pair[0]), _safe_int(pair[1])
+                        if s_i is not None and e_i is not None:
+                            parsed_eps.add((s_i, e_i))
+                tw_show.episodes = parsed_eps
                 if cached_at == 0:
                     updated_cache[cache_key] = {**cached, "cached_at": now_ts}
                 continue
@@ -421,7 +493,6 @@ class TraktClient:
                 pending_fetches.append((tw_show, cache_key, lookup_id))
 
         if pending_fetches:
-            # Ensure token is fresh before parallel threads read it
             self.ensure_valid_token()
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 futs = {
@@ -430,7 +501,14 @@ class TraktClient:
                 }
                 for fut in as_completed(futs):
                     tw_show, cache_key = futs[fut]
-                    eps = fut.result()
+                    try:
+                        eps = fut.result()
+                    except Exception:
+                        eps = None
+                    if eps is None:
+                        tw_show.fetch_failed = True
+                        # Do NOT overwrite cache with empty list on transient failure
+                        continue
                     tw_show.episodes = eps
                     updated_cache[cache_key] = {
                         "last_updated_at": tw_show.last_updated_at,
@@ -440,6 +518,8 @@ class TraktClient:
 
         watched_map: dict[str, set[tuple[int, int]]] = {}
         for tw_show in all_shows:
+            if tw_show.fetch_failed:
+                continue
             for k in tw_show.keys():
                 watched_map[k] = set(tw_show.episodes)
 
@@ -454,25 +534,31 @@ class TraktClient:
         """Return (movie_ratings, show_ratings) mapping MediaId key -> rating (1..10)."""
         movie_ratings: dict[str, int] = {}
         for entry in self.request_paginated("/sync/ratings/movies"):
-            rating = entry.get("rating")
+            if not isinstance(entry, dict):
+                continue
+            rating = _safe_int(entry.get("rating"))
             ids = (entry.get("movie") or {}).get("ids") or {}
-            if rating is None:
+            if rating is None or not isinstance(ids, dict):
                 continue
             if ids.get("imdb"):
-                movie_ratings[f"imdb:{ids['imdb']}"] = int(rating)
-            if ids.get("tmdb"):
-                movie_ratings[f"tmdb:{ids['tmdb']}"] = int(rating)
+                movie_ratings[f"imdb:{ids['imdb']}"] = rating
+            tmdb_id = _safe_int(ids.get("tmdb"))
+            if tmdb_id is not None:
+                movie_ratings[f"tmdb:{tmdb_id}"] = rating
 
         show_ratings: dict[str, int] = {}
         for entry in self.request_paginated("/sync/ratings/shows"):
-            rating = entry.get("rating")
+            if not isinstance(entry, dict):
+                continue
+            rating = _safe_int(entry.get("rating"))
             ids = (entry.get("show") or {}).get("ids") or {}
-            if rating is None:
+            if rating is None or not isinstance(ids, dict):
                 continue
             if ids.get("imdb"):
-                show_ratings[f"imdb:{ids['imdb']}"] = int(rating)
-            if ids.get("tmdb"):
-                show_ratings[f"tmdb:{ids['tmdb']}"] = int(rating)
+                show_ratings[f"imdb:{ids['imdb']}"] = rating
+            tmdb_id = _safe_int(ids.get("tmdb"))
+            if tmdb_id is not None:
+                show_ratings[f"tmdb:{tmdb_id}"] = rating
 
         return movie_ratings, show_ratings
 
@@ -565,15 +651,33 @@ class TraktClient:
         shows: list[dict[str, Any]],
     ) -> dict[str, Any]:
         """Batch-add/update movie and show ratings on Trakt."""
-        totals = {"added_movies": 0, "added_shows": 0, "not_found_movies": 0, "not_found_shows": 0}
+        totals: dict[str, Any] = {
+            "added_movies": 0,
+            "added_shows": 0,
+            "not_found_movies": 0,
+            "not_found_shows": 0,
+            "not_found_keys": [],
+        }
+
+        def _extract_id_keys(ids: dict[str, Any]) -> list[str]:
+            out: list[str] = []
+            if ids.get("imdb"):
+                out.append(f"imdb:{ids['imdb']}")
+            if ids.get("tmdb") is not None:
+                out.append(f"tmdb:{ids['tmdb']}")
+            return out
 
         for i in range(0, len(movies), 100):
             chunk = movies[i : i + 100]
             resp = self.request("POST", "/sync/ratings", payload={"movies": chunk}) or {}
             added = resp.get("added") or {}
             not_found = resp.get("not_found") or {}
+            nf_movies = not_found.get("movies") or []
             totals["added_movies"] += int(added.get("movies") or 0)
-            totals["not_found_movies"] += len(not_found.get("movies") or [])
+            totals["not_found_movies"] += len(nf_movies)
+            for item in nf_movies:
+                for k in _extract_id_keys(item.get("ids") or {}):
+                    totals["not_found_keys"].append(f"rating:movie:{k}")
             if i + 100 < len(movies):
                 time.sleep(1.0)
 
@@ -582,8 +686,12 @@ class TraktClient:
             resp = self.request("POST", "/sync/ratings", payload={"shows": chunk}) or {}
             added = resp.get("added") or {}
             not_found = resp.get("not_found") or {}
+            nf_shows = not_found.get("shows") or []
             totals["added_shows"] += int(added.get("shows") or 0)
-            totals["not_found_shows"] += len(not_found.get("shows") or [])
+            totals["not_found_shows"] += len(nf_shows)
+            for item in nf_shows:
+                for k in _extract_id_keys(item.get("ids") or {}):
+                    totals["not_found_keys"].append(f"rating:show:{k}")
             if i + 100 < len(shows):
                 time.sleep(1.0)
 

@@ -75,19 +75,42 @@ def _atomic_write_json(path: Path, data: dict[str, Any], mode: int = 0o600) -> N
 def load_config(path: Path = CONFIG_PATH) -> dict[str, Any]:
     if not path.exists():
         return {}
-    with path.open("r", encoding="utf-8") as fh:
-        return json.load(fh)
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"Config file {path} is corrupted ({exc}). Fix it or re-run `stremio-trakt-sync setup`."
+        ) from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Config file {path} has unexpected format (expected JSON object).")
+    return data
 
 
 def save_config(config: dict[str, Any], path: Path = CONFIG_PATH) -> None:
     _atomic_write_json(path, config, mode=0o600)
 
 
+def _default_state() -> dict[str, Any]:
+    return {"synced_ratings": {}, "not_found": {}, "consecutive_failures": 0}
+
+
 def load_state(path: Path = STATE_PATH) -> dict[str, Any]:
     if not path.exists():
-        return {"synced_ratings": {}, "not_found": {}, "consecutive_failures": 0}
-    with path.open("r", encoding="utf-8") as fh:
-        data = json.load(fh)
+        return _default_state()
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            raise ValueError("state root is not a JSON object")
+    except (json.JSONDecodeError, ValueError, OSError):
+        # Recover automatically from a corrupted state file instead of failing every future run
+        try:
+            backup = path.with_suffix(".json.corrupt")
+            os.replace(path, backup)
+        except OSError:
+            pass
+        return _default_state()
     data.setdefault("synced_ratings", {})
     data.setdefault("not_found", {})
     data.setdefault("consecutive_failures", 0)

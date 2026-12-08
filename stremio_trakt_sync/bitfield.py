@@ -25,6 +25,15 @@ def _parse_released_ms(released: Any) -> int:
         return _MIN_SORT_KEY
 
 
+def _safe_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (ValueError, TypeError):
+        return None
+
+
 def sort_series_videos(videos: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     """Sort series videos identically to stremio-core LibraryItemState::watched_bitfield.
 
@@ -32,6 +41,8 @@ def sort_series_videos(videos: Iterable[dict[str, Any]]) -> list[dict[str, Any]]
     """
 
     def sort_key(video: dict[str, Any]) -> tuple[int, int, int]:
+        if not isinstance(video, dict):
+            return (_MIN_SORT_KEY, _MIN_SORT_KEY, _MIN_SORT_KEY)
         season = video.get("season")
         episode = video.get("episode")
         # Cinemeta sometimes nests series info or provides top-level season/episode
@@ -40,12 +51,14 @@ def sort_series_videos(videos: Iterable[dict[str, Any]]) -> list[dict[str, Any]]
         if episode is None and isinstance(video.get("seriesInfo"), dict):
             episode = video["seriesInfo"].get("episode")
 
-        season_key = int(season) if season is not None else _MIN_SORT_KEY
-        episode_key = int(episode) if episode is not None else _MIN_SORT_KEY
+        s_int = _safe_int(season)
+        e_int = _safe_int(episode)
+        season_key = s_int if s_int is not None else _MIN_SORT_KEY
+        episode_key = e_int if e_int is not None else _MIN_SORT_KEY
         released_key = _parse_released_ms(video.get("released"))
         return (season_key, episode_key, released_key)
 
-    return sorted(videos, key=sort_key)
+    return sorted((v for v in videos if isinstance(v, dict)), key=sort_key)
 
 
 class BitField8:
@@ -143,19 +156,18 @@ def decode_watched_video_ids(serialized: str, video_ids: list[str]) -> list[str]
 
     try:
         compressed = base64.b64decode(b64_buf)
+        offset = (anchor_length - 1) - anchor_video_idx
+        if offset != 0:
+            prev_buf = BitField8.from_packed(compressed, anchor_length)
+            resized = BitField8(len(video_ids))
+            for i in range(len(video_ids)):
+                idx_in_prev = i + offset
+                if 0 <= idx_in_prev < prev_buf.length:
+                    resized.set(i, prev_buf.get(idx_in_prev))
+            bitfield = resized
+        else:
+            bitfield = BitField8.from_packed(compressed, len(video_ids))
     except Exception:
         return []
-
-    offset = (anchor_length - 1) - anchor_video_idx
-    if offset != 0:
-        prev_buf = BitField8.from_packed(compressed, anchor_length)
-        resized = BitField8(len(video_ids))
-        for i in range(len(video_ids)):
-            idx_in_prev = i + offset
-            if 0 <= idx_in_prev < prev_buf.length:
-                resized.set(i, prev_buf.get(idx_in_prev))
-        bitfield = resized
-    else:
-        bitfield = BitField8.from_packed(compressed, len(video_ids))
 
     return [vid for i, vid in enumerate(video_ids) if bitfield.get(i)]

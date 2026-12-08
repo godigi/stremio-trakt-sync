@@ -21,20 +21,32 @@ def _is_source_checkout(root: Path) -> bool:
     return (root / "pyproject.toml").exists()
 
 
+def _in_virtualenv() -> bool:
+    return sys.prefix != sys.base_prefix
+
+
 def _build_plist(hour: int, minute: int) -> dict:
-    python_bin = sys.executable
     project_root = _project_root()
+    is_checkout = _is_source_checkout(project_root)
     env_vars = {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"}
+
+    # For source checkouts outside a venv, use `/usr/bin/env python3` so Homebrew Python
+    # version upgrades (e.g. 3.15 -> 3.16) never break the scheduled job.
+    if is_checkout and not _in_virtualenv():
+        program_args = ["/usr/bin/env", "python3", "-m", "stremio_trakt_sync", "sync"]
+    else:
+        program_args = [sys.executable, "-m", "stremio_trakt_sync", "sync"]
+
     plist: dict = {
         "Label": LABEL,
-        "ProgramArguments": [python_bin, "-m", "stremio_trakt_sync", "sync"],
+        "ProgramArguments": program_args,
         "EnvironmentVariables": env_vars,
         "StartCalendarInterval": {"Hour": hour, "Minute": minute},
         "StandardOutPath": str(LOG_PATH),
         "StandardErrorPath": str(LOG_PATH),
         "RunAtLoad": False,
     }
-    if _is_source_checkout(project_root):
+    if is_checkout:
         plist["WorkingDirectory"] = str(project_root)
         env_vars["PYTHONPATH"] = str(project_root)
     return plist

@@ -13,8 +13,8 @@ from stremio_trakt_sync.bitfield import (
     encode_watched_video_ids,
     sort_series_videos,
 )
-from stremio_trakt_sync.config import SyncLockedError, sync_lock
-from stremio_trakt_sync.launchd import trim_log_file
+from stremio_trakt_sync.config import SyncLockedError, load_state, sync_lock
+from stremio_trakt_sync.launchd import _build_plist, trim_log_file
 from stremio_trakt_sync.stremio import (
     MediaId,
     ReactionItem,
@@ -25,10 +25,11 @@ from stremio_trakt_sync.stremio import (
 )
 from stremio_trakt_sync.sync import (
     SyncPlan,
+    check_empty_anomaly,
     compute_sync_plan,
     populate_trakt_to_stremio_plan,
 )
-from stremio_trakt_sync.trakt import TraktWatchedMovie, TraktWatchedShow
+from stremio_trakt_sync.trakt import TraktClient, TraktError, TraktWatchedMovie, TraktWatchedShow
 
 
 class TestBitfield(unittest.TestCase):
@@ -262,6 +263,110 @@ class TestReliabilityHelpers(unittest.TestCase):
             self.assertLessEqual(len(content), 200)
             self.assertTrue(content.startswith("line "))
             self.assertTrue(content.endswith("line 0099 payload\n"))
+
+    def test_corrupt_state_file_recovers_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "state.json"
+            state_path.write_text("{broken json!!!", encoding="utf-8")
+            state = load_state(state_path)
+            self.assertEqual(state["synced_ratings"], {})
+            self.assertEqual(state["consecutive_failures"], 0)
+            self.assertTrue((Path(tmpdir) / "state.json.corrupt").exists())
+
+    def test_empty_anomaly_guard(self) -> None:
+        prev = {"stremio_movies": 50, "stremio_shows": 10, "trakt_movies": 60, "trakt_shows": 12}
+        with self.assertRaises(RuntimeError):
+            check_empty_anomaly(prev, 0, 0, 60, 12, allow_empty=False)
+        with self.assertRaises(RuntimeError):
+            check_empty_anomaly(prev, 50, 10, 0, 0, allow_empty=False)
+        # Explicit override works
+        check_empty_anomaly(prev, 0, 0, 0, 0, allow_empty=True)
+        # Normal populated counts pass
+        check_empty_anomaly(prev, 50, 10, 60, 12, allow_empty=False)
+
+    def test_malformed_stremio_and_cinemeta_records_do_not_crash(self) -> None:
+        library = [
+            "not-a-dict",
+            {"_id": "tt0133093", "type": "movie", "name": "Bad Count", "state": {"timesWatched": "weird"}},
+            {
+                "_id": "tt0944947",
+                "type": "series",
+                "name": "Bad Bitfield",
+                "state": {"watched": "tt0944947:1:1:1:NOT_VALID_ZLIB!!!", "flaggedWatched": "nope"},
+            },
+        ]
+        bad_meta = lambda _sid: {
+            "videos": [
+                "garbage",
+                {"id": "tt0944947:1:1", "season": "bad", "episode": ""},
+            ]
+        }
+        movies, shows, _ = extract_watched_from_library(library, series_meta_fetcher=bad_meta)
+        self.assertEqual(movies, [])
+        self.assertEqual(shows, [])
+
+    def test_failed_trakt_show_is_skipped_and_rating_not_found_ignored(self) -> None:
+        plan = compute_sync_plan(
+            watched_movies=[],
+            watched_shows=[
+                WatchedShow(MediaId("imdb", "tt111"), "Failed Show", {(1, 1)}),
+                WatchedShow(MediaId("imdb", "tt222"), "Healthy Show", {(1, 1)}),
+            ],
+            liked_items=[
+                ReactionItem("movie", MediaId("imdb", "tt333"), "Unknown Indie"),
+            ],
+            loved_items=[],
+            trakt_watched_movies=set(),
+            trakt_watched_shows={},
+            trakt_movie_ratings={},
+            trakt_show_ratings={},
+            ignored_not_found={"rating:movie:imdb:tt333"},
+            skipped_show_keys={"imdb:tt111"},
+        )
+        self.assertEqual([s.show.media_id.value for s in plan.shows_to_watch], ["tt222"])
+        self.assertEqual(plan.movies_to_rate, [])
+        self.assertEqual(plan.skipped_not_found_count, 1)
+
+    def test_trakt_paginated_rejects_schema_drift_non_list(self) -> None:
+        client = TraktClient(client_id="cid", access_token="tok")
+        client.request_with_headers = lambda method, path, payload=None: ({"unexpected": "wrapper"}, {})  # type: ignore[method-assign]
+        with self.assertRaises(TraktError):
+            client.request_paginated("/sync/watched/movies")
+
+    def test_trakt_refresh_guard_prevents_double_refresh(self) -> None:
+        refresh_calls = 0
+        client = TraktClient(client_id="cid", access_token="old_tok", refresh_token="ref_tok")
+
+        def fake_refresh():
+            nonlocal refresh_calls
+            refresh_calls += 1
+            client.access_token = "new_tok"
+            return {"access_token": "new_tok"}
+
+        client.refresh_access_token = fake_refresh  # type: ignore[method-assign]
+        client._refresh_if_still_stale("old_tok")
+        # Second thread arriving with the same stale token sees it's already rotated
+        client._refresh_if_still_stale("old_tok")
+        self.assertEqual(refresh_calls, 1)
+
+    def test_failed_trakt_show_progress_does_not_poison_cache(self) -> None:
+        client = TraktClient(client_id="cid", access_token="tok", created_at=9999999999, expires_in=86400)
+        client.request_paginated = lambda path, limit=100: [  # type: ignore[method-assign]
+            {
+                "show": {"title": "Broken Show", "ids": {"imdb": "tt404", "trakt": 404}},
+                "last_updated_at": "2026-01-01T00:00:00.000Z",
+            }
+        ]
+        client._fetch_show_progress_episodes = lambda lookup_id: None  # type: ignore[method-assign]
+        watched_map, shows, updated_cache = client.get_watched_shows_detailed(shows_cache={})
+        self.assertEqual(watched_map, {})
+        self.assertEqual(len(shows), 1)
+        self.assertTrue(shows[0].fetch_failed)
+        self.assertNotIn("imdb:tt404", updated_cache)
+
+    def test_launchd_plist_uses_env_python_for_source_checkout(self) -> None:
+        plist = _build_plist(4, 0)
+        self.assertEqual(plist["ProgramArguments"][:2], ["/usr/bin/env", "python3"])
 
 
 if __name__ == "__main__":

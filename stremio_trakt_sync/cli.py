@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import os
+import stat
 import sys
 import time
 from datetime import datetime
@@ -18,7 +20,13 @@ from .config import (
     save_config,
 )
 from .launchd import LOG_PATH, install_schedule, schedule_status, uninstall_schedule
-from .stremio import StremioError, login as stremio_login, verify_auth_key
+from .stremio import (
+    StremioError,
+    fetch_liked_and_loved,
+    fetch_series_meta,
+    login as stremio_login,
+    verify_auth_key,
+)
 from .sync import build_trakt_client, run_sync
 from .trakt import TraktClient, TraktError
 
@@ -119,9 +127,94 @@ def cmd_sync(args: argparse.Namespace) -> int:
         two_way=not args.one_way,
         use_cache=not args.no_cache,
         retry_not_found=args.retry_not_found,
+        allow_empty=args.allow_empty,
         verbose=args.verbose,
     )
     return 0
+
+
+def cmd_doctor(_args: argparse.Namespace) -> int:
+    """Run live end-to-end health checks against Stremio, Cinemeta, Trakt, and local config."""
+    print(f"stremio-trakt-sync v{__version__} doctor\n")
+    all_ok = True
+
+    def _ok(label: str, detail: str) -> None:
+        print(f"  [OK]   {label}: {detail}")
+
+    def _warn(label: str, detail: str) -> None:
+        print(f"  [WARN] {label}: {detail}")
+
+    def _fail(label: str, detail: str) -> None:
+        nonlocal all_ok
+        all_ok = False
+        print(f"  [FAIL] {label}: {detail}")
+
+    # 1. Config & permissions
+    if not CONFIG_PATH.exists():
+        _fail("Config", f"Not found at {CONFIG_PATH}. Run `stremio-trakt-sync setup`.")
+        return 1
+    try:
+        config = load_config()
+        mode = stat.S_IMODE(os.stat(CONFIG_PATH).st_mode)
+        if mode & 0o077:
+            _warn("Config", f"Loaded {CONFIG_PATH}, but permissions are {oct(mode)} (recommend chmod 600)")
+        else:
+            _ok("Config", f"Loaded {CONFIG_PATH} (mode {oct(mode)})")
+    except Exception as exc:
+        _fail("Config", str(exc))
+        return 1
+
+    # 2. Stremio authKey
+    auth_key = (config.get("stremio") or {}).get("auth_key")
+    if not auth_key:
+        _fail("Stremio API", "No auth_key configured. Run `stremio-trakt-sync setup --stremio-only`.")
+    else:
+        try:
+            user = verify_auth_key(auth_key)
+            acct = user.get("email") or user.get("_id")
+            _ok("Stremio API", f"Authenticated as {acct}")
+        except Exception as exc:
+            _fail("Stremio API", str(exc))
+
+        # 3. Stremio Likes/Loves service
+        try:
+            liked, loved = fetch_liked_and_loved(auth_key)
+            _ok("Stremio Likes", f"Reachable ({len(liked)} liked, {len(loved)} loved)")
+        except Exception as exc:
+            _warn("Stremio Likes", f"Unavailable ({exc}) — watch history sync will still work")
+
+    # 4. Cinemeta metadata service
+    meta = fetch_series_meta("tt0903747")
+    if isinstance(meta, dict) and isinstance(meta.get("videos"), list) and meta["videos"]:
+        _ok("Cinemeta", f"Reachable ({len(meta['videos'])} videos returned for test series)")
+    else:
+        _fail("Cinemeta", "Could not fetch test series metadata from v3-cinemeta.strem.io")
+
+    # 5. Trakt API & token refresh
+    trakt_cfg = config.get("trakt") or {}
+    if not trakt_cfg.get("client_id") or not trakt_cfg.get("access_token"):
+        _fail("Trakt API", "Not configured. Run `stremio-trakt-sync setup --trakt-only`.")
+    else:
+        try:
+            trakt = build_trakt_client(config)
+            settings = trakt.get_user_settings()
+            username = (settings.get("user") or {}).get("username") or "unknown"
+            _ok("Trakt API", f"Authenticated as @{username}")
+        except Exception as exc:
+            _fail("Trakt API", str(exc))
+
+    # 6. Schedule (macOS)
+    if sys.platform == "darwin":
+        sched = schedule_status()
+        if sched["installed"] and sched["loaded"]:
+            _ok("Daily job", f"Loaded via launchd at {sched['schedule_time']} local time")
+        elif sched["installed"]:
+            _warn("Daily job", "Plist exists but is not loaded; run `stremio-trakt-sync schedule install`")
+        else:
+            _warn("Daily job", "Not installed (optional: `stremio-trakt-sync schedule install`)")
+
+    print("\nAll checks passed." if all_ok else "\nOne or more checks failed.")
+    return 0 if all_ok else 1
 
 
 def cmd_status(_args: argparse.Namespace) -> int:
@@ -223,11 +316,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Retry items that Trakt previously reported as not found",
     )
+    p_sync.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="Allow syncing even if Stremio or Trakt suddenly returns 0 watched items",
+    )
     p_sync.add_argument("-v", "--verbose", action="store_true", help="Print detailed item list")
     p_sync.set_defaults(func=cmd_sync)
 
     p_status = sub.add_parser("status", help="Show connection and schedule status")
     p_status.set_defaults(func=cmd_status)
+
+    p_doctor = sub.add_parser("doctor", help="Run live health checks on Stremio, Cinemeta, Trakt, and schedule")
+    p_doctor.set_defaults(func=cmd_doctor)
 
     p_sched = sub.add_parser("schedule", help="Manage the daily macOS launchd background job")
     p_sched.add_argument("action", choices=["install", "uninstall", "status"])

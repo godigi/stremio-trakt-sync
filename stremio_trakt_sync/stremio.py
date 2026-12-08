@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from . import __version__
 from .bitfield import (
     decode_watched_video_ids,
     encode_watched_video_ids,
@@ -23,7 +24,8 @@ from .bitfield import (
 STREMIO_API_BASE = "https://api.strem.io/api"
 CINEMETA_BASE = "https://v3-cinemeta.strem.io"
 LIKES_BASE = "https://likes.stremio.com"
-USER_AGENT = "stremio-trakt-sync/1.0"
+USER_AGENT = f"stremio-trakt-sync/{__version__}"
+MAX_CATALOG_PAGES = 100
 
 _IMDB_RE = re.compile(r"^tt\d+$")
 _TMDB_RE = re.compile(r"^tmdb:(\d+)$")
@@ -94,6 +96,15 @@ def _normalize_timestamp(ts: Any) -> str | None:
         return None
 
 
+def _safe_int(val: Any, default: int | None = None) -> int | None:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (ValueError, TypeError):
+        return default
+
+
 def _http_json(
     url: str,
     payload: dict[str, Any] | None = None,
@@ -110,7 +121,18 @@ def _http_json(
         req = urllib.request.Request(url, data=data, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                return json.loads(raw)
+            except json.JSONDecodeError as exc:
+                # Transient proxy/CDN HTML error page or truncated response
+                if attempt < max_retries:
+                    time.sleep(2 ** attempt)
+                    continue
+                snippet = raw.strip().replace("\n", " ")[:160]
+                raise StremioError(
+                    f"Non-JSON response from {url}: {snippet!r}"
+                ) from exc
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")[:300]
             if exc.code == 429 and attempt < max_retries:
@@ -122,13 +144,25 @@ def _http_json(
                 time.sleep(2 ** attempt)
                 continue
             raise StremioError(f"HTTP {exc.code} from {url}: {body}") from exc
-        except urllib.error.URLError as exc:
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
             if attempt < max_retries:
                 time.sleep(2 ** attempt)
                 continue
-            raise StremioError(f"Network error calling {url}: {exc.reason}") from exc
+            reason = getattr(exc, "reason", str(exc))
+            raise StremioError(f"Network error calling {url}: {reason}") from exc
 
     raise StremioError(f"Exceeded retries calling {url}")
+
+
+def _extract_stremio_error(resp: Any) -> str | None:
+    if not isinstance(resp, dict):
+        return f"Unexpected response type ({type(resp).__name__})"
+    err = resp.get("error")
+    if not err:
+        return None
+    if isinstance(err, dict):
+        return err.get("message") or str(err)
+    return str(err)
 
 
 def login(email: str, password: str) -> tuple[str, dict[str, Any]]:
@@ -137,14 +171,14 @@ def login(email: str, password: str) -> tuple[str, dict[str, Any]]:
         f"{STREMIO_API_BASE}/login",
         payload={"type": "Auth", "email": email, "password": password},
     )
-    if resp.get("error"):
-        msg = resp["error"].get("message") or str(resp["error"])
-        raise StremioError(f"Stremio login failed: {msg}")
+    err = _extract_stremio_error(resp)
+    if err:
+        raise StremioError(f"Stremio login failed: {err}")
     result = resp.get("result") or {}
-    auth_key = result.get("authKey")
+    auth_key = result.get("authKey") if isinstance(result, dict) else None
     if not auth_key:
         raise StremioError("Stremio login did not return an authKey.")
-    return auth_key, result.get("user") or {}
+    return auth_key, (result.get("user") if isinstance(result.get("user"), dict) else {})
 
 
 def verify_auth_key(auth_key: str) -> dict[str, Any]:
@@ -153,9 +187,9 @@ def verify_auth_key(auth_key: str) -> dict[str, Any]:
         f"{STREMIO_API_BASE}/getUser",
         payload={"type": "GetUser", "authKey": auth_key},
     )
-    if resp.get("error"):
-        msg = resp["error"].get("message") or str(resp["error"])
-        raise StremioError(f"Invalid Stremio authKey: {msg}")
+    err = _extract_stremio_error(resp)
+    if err:
+        raise StremioError(f"Invalid Stremio authKey: {err}")
     result = resp.get("result")
     if not isinstance(result, dict) or not result.get("_id"):
         raise StremioError("Invalid Stremio authKey (empty user response).")
@@ -174,12 +208,14 @@ def fetch_library(auth_key: str) -> list[dict[str, Any]]:
         },
         timeout=60,
     )
-    if resp.get("error"):
-        msg = resp["error"].get("message") or str(resp["error"])
-        raise StremioError(f"Failed to fetch Stremio library: {msg}")
+    err = _extract_stremio_error(resp)
+    if err:
+        raise StremioError(f"Failed to fetch Stremio library: {err}")
     result = resp.get("result")
     if not isinstance(result, list):
-        raise StremioError("Unexpected datastoreGet response format.")
+        raise StremioError(
+            f"Unexpected datastoreGet response format (expected list, got {type(result).__name__})."
+        )
     return result
 
 
@@ -277,7 +313,7 @@ def build_watched_movie_library_item(
     if existing_item is not None:
         item = copy.deepcopy(existing_item)
         state = item.setdefault("state", {})
-        state["timesWatched"] = max(1, int(state.get("timesWatched") or 0))
+        state["timesWatched"] = max(1, _safe_int(state.get("timesWatched"), 0) or 0)
         state["lastWatched"] = _max_iso(state.get("lastWatched"), last_watched)
         state["timeOffset"] = 0
         item["_mtime"] = now
@@ -340,19 +376,19 @@ def build_watched_series_library_item(
         vid = v.get("id", "")
         if not vid:
             continue
-        season = v.get("season")
-        episode = v.get("episode")
+        season = _safe_int(v.get("season"))
+        episode = _safe_int(v.get("episode"))
         if season is None and isinstance(v.get("seriesInfo"), dict):
-            season = v["seriesInfo"].get("season")
+            season = _safe_int(v["seriesInfo"].get("season"))
         if episode is None and isinstance(v.get("seriesInfo"), dict):
-            episode = v["seriesInfo"].get("episode")
+            episode = _safe_int(v["seriesInfo"].get("episode"))
         if season is None or episode is None:
             m = _EPISODE_ID_RE.match(vid)
             if m:
                 season = int(m.group(2))
                 episode = int(m.group(3))
         if season is not None and episode is not None:
-            pair = (int(season), int(episode))
+            pair = (season, episode)
             se_to_vid.setdefault(pair, vid)
             vid_to_se[vid] = pair
 
@@ -385,7 +421,7 @@ def build_watched_series_library_item(
         item = copy.deepcopy(existing_item)
         state = item.setdefault("state", {})
         state["watched"] = serialized
-        state["timesWatched"] = max(int(state.get("timesWatched") or 0), len(union_ids))
+        state["timesWatched"] = max(_safe_int(state.get("timesWatched"), 0) or 0, len(union_ids))
         state["lastWatched"] = _max_iso(state.get("lastWatched"), last_watched)
         item["_mtime"] = now
         return item, newly_added_pairs
@@ -462,7 +498,7 @@ def extract_watched_from_library(
             continue
 
         if item_type == "movie":
-            times_watched = int(state.get("timesWatched") or 0)
+            times_watched = _safe_int(state.get("timesWatched"), 0) or 0
             if times_watched <= 0:
                 continue
             media_id = parse_media_id(raw_id)
@@ -478,7 +514,7 @@ def extract_watched_from_library(
 
         elif item_type == "series":
             watched_field = state.get("watched")
-            flagged_watched = int(state.get("flaggedWatched") or 0)
+            flagged_watched = _safe_int(state.get("flaggedWatched"), 0) or 0
             video_id_state = state.get("video_id")
 
             if not watched_field and not (flagged_watched > 0 and video_id_state):
@@ -506,17 +542,16 @@ def extract_watched_from_library(
 
                     for wid in watched_ids:
                         vobj = vid_lookup.get(wid) or {}
-                        season = vobj.get("season")
-                        episode = vobj.get("episode")
+                        season = _safe_int(vobj.get("season"))
+                        episode = _safe_int(vobj.get("episode"))
                         if season is None or episode is None:
                             m = _EPISODE_ID_RE.match(wid)
                             if m:
                                 season = int(m.group(2))
                                 episode = int(m.group(3))
                         if season is not None and episode is not None:
-                            s_num, e_num = int(season), int(episode)
-                            if s_num >= 0 and e_num >= 1:
-                                episodes.add((s_num, e_num))
+                            if season >= 0 and episode >= 1:
+                                episodes.add((season, episode))
 
             # Fallback if a single episode was flagged watched without a bitfield
             if not episodes and flagged_watched > 0 and isinstance(video_id_state, str):
@@ -575,8 +610,10 @@ def _fetch_likes_addon_items(auth_key: str, addon_kind: str) -> list[ReactionIte
         )
 
         skip = 0
+        pages = 0
         seen_in_catalog: set[str] = set()
-        while True:
+        while pages < MAX_CATALOG_PAGES:
+            pages += 1
             if skip == 0:
                 url = f"{addon_base}/catalog/{cat_type}/{urllib.parse.quote(cat_id, safe='')}.json"
             else:
