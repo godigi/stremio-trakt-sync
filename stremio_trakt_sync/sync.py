@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import socket
 import sys
 import time
 from typing import Any
@@ -23,22 +24,55 @@ from .config import (
 )
 from .launchd import notify_macos, trim_log_file
 from .stremio import (
+    LibraryWatchlistItem,
     ReactionItem,
     SeriesMetaCache,
     StremioError,
     WatchedMovie,
     WatchedShow,
+    build_library_watchlist_item,
     build_watched_movie_library_item,
     build_watched_series_library_item,
+    extract_library_watchlist,
     extract_watched_from_library,
     fetch_library,
     fetch_liked_and_loved,
     parse_media_id,
     put_library_items,
 )
-from .trakt import TraktClient, TraktError, TraktWatchedMovie, TraktWatchedShow
+from .trakt import (
+    TraktClient,
+    TraktError,
+    TraktWatchedMovie,
+    TraktWatchedShow,
+    TraktWatchlistItem,
+)
 
 NOT_FOUND_TTL_SECONDS = 30 * 86400
+DEFAULT_NETWORK_WAIT_SECONDS = 30
+
+
+def wait_for_network(
+    timeout_seconds: int = DEFAULT_NETWORK_WAIT_SECONDS,
+    hosts: tuple[str, ...] = ("api.strem.io", "api.trakt.tv"),
+    poll_interval: float = 2.0,
+) -> bool:
+    """Wait briefly for network/DNS readiness (handles macOS launchd wake-from-sleep Wi-Fi lag)."""
+    deadline = time.monotonic() + max(0, timeout_seconds)
+    while True:
+        all_reachable = True
+        for host in hosts:
+            try:
+                with socket.create_connection((host, 443), timeout=3.0):
+                    pass
+            except OSError:
+                all_reachable = False
+                break
+        if all_reachable:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(min(poll_interval, max(0.1, deadline - time.monotonic())))
 
 
 @dataclass
@@ -74,17 +108,28 @@ class StremioShowChange:
 
 
 @dataclass
+class StremioWatchlistChange:
+    media_type: str  # "movie" or "show"
+    title: str
+    stremio_id: str
+    library_item: dict[str, Any]
+
+
+@dataclass
 class SyncPlan:
     # Stremio -> Trakt
     movies_to_watch: list[tuple[WatchedMovie, dict[str, Any]]] = field(default_factory=list)
     shows_to_watch: list[ShowWatchChange] = field(default_factory=list)
     movies_to_rate: list[RatingChange] = field(default_factory=list)
     shows_to_rate: list[RatingChange] = field(default_factory=list)
+    watchlist_movies_to_trakt: list[tuple[LibraryWatchlistItem, dict[str, Any]]] = field(default_factory=list)
+    watchlist_shows_to_trakt: list[tuple[LibraryWatchlistItem, dict[str, Any]]] = field(default_factory=list)
     preserved_manual_ratings: list[tuple[ReactionItem, int, int]] = field(default_factory=list)
     skipped_not_found_count: int = 0
-    # Trakt -> Stremio (watched history only, additive)
+    # Trakt -> Stremio (watched history + optional watchlist, additive)
     stremio_movies_to_watch: list[StremioMovieChange] = field(default_factory=list)
     stremio_shows_to_watch: list[StremioShowChange] = field(default_factory=list)
+    stremio_watchlist_to_pin: list[StremioWatchlistChange] = field(default_factory=list)
 
     @property
     def total_new_episodes(self) -> int:
@@ -101,11 +146,17 @@ class SyncPlan:
             or self.shows_to_watch
             or self.movies_to_rate
             or self.shows_to_rate
+            or self.watchlist_movies_to_trakt
+            or self.watchlist_shows_to_trakt
         )
 
     @property
     def has_stremio_changes(self) -> bool:
-        return bool(self.stremio_movies_to_watch or self.stremio_shows_to_watch)
+        return bool(
+            self.stremio_movies_to_watch
+            or self.stremio_shows_to_watch
+            or self.stremio_watchlist_to_pin
+        )
 
     @property
     def has_changes(self) -> bool:
@@ -345,6 +396,95 @@ def populate_trakt_to_stremio_plan(
             )
 
 
+def populate_watchlist_plan(
+    plan: SyncPlan,
+    library_items: list[dict[str, Any]],
+    trakt_watchlist_movie_keys: set[str],
+    trakt_watchlist_show_keys: set[str],
+    trakt_watchlist_items: list[TraktWatchlistItem],
+    trakt_watched_movies: set[str],
+    trakt_watched_shows: dict[str, set[tuple[int, int]]],
+    two_way: bool = True,
+    ignored_not_found: set[str] | None = None,
+    now_iso: str | None = None,
+) -> None:
+    """Populate additive watchlist sync (Stremio Library <-> Trakt Watchlist)."""
+    ignored = ignored_not_found or set()
+    stremio_library_items = extract_library_watchlist(library_items)
+
+    # 1. Stremio Library -> Trakt Watchlist (skip already-watched items so Trakt won't auto-remove them)
+    for item in sorted(stremio_library_items, key=lambda x: (x.media_type, x.title.lower())):
+        key = item.media_id.key()
+        if f"watchlist:{item.media_type}:{key}" in ignored:
+            plan.skipped_not_found_count += 1
+            continue
+        if item.media_type == "movie":
+            if key in trakt_watchlist_movie_keys or key in trakt_watched_movies:
+                continue
+            plan.watchlist_movies_to_trakt.append((item, {"ids": item.media_id.to_trakt_ids()}))
+        else:
+            if key in trakt_watchlist_show_keys or key in trakt_watched_shows:
+                continue
+            plan.watchlist_shows_to_trakt.append((item, {"ids": item.media_id.to_trakt_ids()}))
+
+    if not two_way:
+        return
+
+    # 2. Trakt Watchlist -> Stremio Library (pin with removed=False, temp=False)
+    pinned_keys = {(i.media_type, i.media_id.key()) for i in stremio_library_items}
+    existing_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    for doc in library_items:
+        if not isinstance(doc, dict):
+            continue
+        itype = doc.get("type")
+        mid = parse_media_id(doc.get("_id"))
+        if itype in ("movie", "series") and mid is not None:
+            mtype = "movie" if itype == "movie" else "show"
+            existing_by_key[(mtype, mid.key())] = doc
+
+    # If a watched-sync update already exists for an item, layer pinning on top of it
+    planned_stremio_by_id: dict[str, dict[str, Any]] = {}
+    for mc in plan.stremio_movies_to_watch:
+        planned_stremio_by_id[mc.stremio_id] = mc.library_item
+    for sc in plan.stremio_shows_to_watch:
+        planned_stremio_by_id[sc.stremio_id] = sc.library_item
+
+    seen_ids: set[tuple[str, str]] = set()
+    for tw in sorted(trakt_watchlist_items, key=lambda x: (x.media_type, x.title.lower())):
+        keys = tw.keys()
+        if any((tw.media_type, k) in pinned_keys for k in keys):
+            continue
+        stremio_id = tw.stremio_id()
+        if not stremio_id or (tw.media_type, stremio_id) in seen_ids:
+            continue
+        seen_ids.add((tw.media_type, stremio_id))
+
+        existing = None
+        for k in keys:
+            if (tw.media_type, k) in existing_by_key:
+                existing = existing_by_key[(tw.media_type, k)]
+                break
+
+        raw_id = existing["_id"] if existing is not None else stremio_id
+        base_doc = planned_stremio_by_id.get(raw_id) or existing
+        item_type = "movie" if tw.media_type == "movie" else "series"
+        updated_doc = build_library_watchlist_item(
+            existing_item=base_doc,
+            raw_id=raw_id,
+            item_type=item_type,
+            title=tw.title,
+            now_iso=now_iso,
+        )
+        plan.stremio_watchlist_to_pin.append(
+            StremioWatchlistChange(
+                media_type=tw.media_type,
+                title=tw.title,
+                stremio_id=raw_id,
+                library_item=updated_doc,
+            )
+        )
+
+
 def build_trakt_client(config: dict[str, Any]) -> TraktClient:
     trakt_cfg = config.get("trakt") or {}
 
@@ -445,9 +585,20 @@ def run_sync(
     use_cache: bool = True,
     retry_not_found: bool = False,
     allow_empty: bool = False,
+    sync_watchlist: bool | None = None,
+    wait_network: bool | None = None,
     verbose: bool = False,
 ) -> dict[str, Any]:
     trim_log_file()
+    should_wait_network = (not sys.stdout.isatty()) if wait_network is None else wait_network
+    if should_wait_network:
+        if not wait_for_network(DEFAULT_NETWORK_WAIT_SECONDS):
+            exc = RuntimeError(
+                f"Network unavailable after waiting {DEFAULT_NETWORK_WAIT_SECONDS}s; skipping sync."
+            )
+            if not dry_run:
+                _record_failure(exc)
+            raise exc
     with sync_lock():
         try:
             return _run_sync_locked(
@@ -457,6 +608,7 @@ def run_sync(
                 use_cache=use_cache,
                 retry_not_found=retry_not_found,
                 allow_empty=allow_empty,
+                sync_watchlist=sync_watchlist,
                 verbose=verbose,
             )
         except Exception as exc:
@@ -472,6 +624,7 @@ def _run_sync_locked(
     use_cache: bool = True,
     retry_not_found: bool = False,
     allow_empty: bool = False,
+    sync_watchlist: bool | None = None,
     verbose: bool = False,
 ) -> dict[str, Any]:
     config = load_config()
@@ -487,8 +640,18 @@ def _run_sync_locked(
 
     liked_rating = int(prefs.get("liked_rating", DEFAULT_LIKED_RATING))
     loved_rating = int(prefs.get("loved_rating", DEFAULT_LOVED_RATING))
+    watchlist_enabled = (
+        bool(sync_watchlist)
+        if sync_watchlist is not None
+        else bool(prefs.get("sync_watchlist", False))
+    )
 
-    direction_label = "Stremio <-> Trakt (2-way watched + ratings)" if two_way else "Stremio -> Trakt"
+    wl_suffix = " + watchlist" if watchlist_enabled else ""
+    direction_label = (
+        f"Stremio <-> Trakt (2-way watched + ratings{wl_suffix})"
+        if two_way
+        else f"Stremio -> Trakt (watched + ratings{wl_suffix})"
+    )
     print(
         f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Starting {direction_label} sync"
         f"{' (DRY RUN)' if dry_run else ''}..."
@@ -589,6 +752,21 @@ def _run_sync_locked(
             meta_cache=meta_cache,
         )
 
+    if watchlist_enabled:
+        print("  Fetching Trakt watchlist...")
+        wl_movie_keys, wl_show_keys, wl_items = trakt.get_watchlist()
+        populate_watchlist_plan(
+            plan=plan,
+            library_items=library_items,
+            trakt_watchlist_movie_keys=wl_movie_keys,
+            trakt_watchlist_show_keys=wl_show_keys,
+            trakt_watchlist_items=wl_items,
+            trakt_watched_movies=trakt_watched_movies,
+            trakt_watched_shows=trakt_watched_shows,
+            two_way=two_way,
+            ignored_not_found=ignored_not_found,
+        )
+
     print("\nSync plan (Stremio -> Trakt):")
     print(f"  + Movies to mark watched:   {len(plan.movies_to_watch)}")
     print(
@@ -597,6 +775,11 @@ def _run_sync_locked(
     )
     print(f"  + Movie ratings to set:     {len(plan.movies_to_rate)}")
     print(f"  + Show ratings to set:      {len(plan.shows_to_rate)}")
+    if watchlist_enabled:
+        print(
+            f"  + Watchlist items to add:   "
+            f"{len(plan.watchlist_movies_to_trakt)} movies, {len(plan.watchlist_shows_to_trakt)} shows"
+        )
     if plan.preserved_manual_ratings:
         print(
             f"  ~ Manual Trakt ratings preserved (not overwritten): "
@@ -609,12 +792,15 @@ def _run_sync_locked(
         )
 
     if two_way:
-        print("\nSync plan (Trakt -> Stremio, watched only):")
+        wl_label = "watched + watchlist" if watchlist_enabled else "watched only"
+        print(f"\nSync plan (Trakt -> Stremio, {wl_label}):")
         print(f"  + Movies to mark watched:   {len(plan.stremio_movies_to_watch)}")
         print(
             f"  + Episodes to mark watched: {plan.total_stremio_new_episodes} "
             f"(across {len(plan.stremio_shows_to_watch)} shows)"
         )
+        if watchlist_enabled:
+            print(f"  + Watchlist items to pin:   {len(plan.stremio_watchlist_to_pin)}")
 
     if verbose or dry_run:
         if plan.movies_to_watch:
@@ -688,18 +874,36 @@ def _run_sync_locked(
             if len(plan.stremio_shows_to_watch) > 30:
                 print(f"    ... and {len(plan.stremio_shows_to_watch) - 30} more shows")
 
+        if plan.watchlist_movies_to_trakt or plan.watchlist_shows_to_trakt:
+            print("\n  [Stremio -> Trakt] Watchlist items to add:")
+            wl_all = plan.watchlist_movies_to_trakt + plan.watchlist_shows_to_trakt
+            for item, _ in wl_all[:40]:
+                print(f"    - [{item.media_type}] {item.title} ({item.media_id.key()})")
+            if len(wl_all) > 40:
+                print(f"    ... and {len(wl_all) - 40} more")
+
+        if plan.stremio_watchlist_to_pin:
+            print("\n  [Trakt -> Stremio] Watchlist items to pin in Library:")
+            for change in plan.stremio_watchlist_to_pin[:40]:
+                print(f"    - [{change.media_type}] {change.title} ({change.stremio_id})")
+            if len(plan.stremio_watchlist_to_pin) > 40:
+                print(f"    ... and {len(plan.stremio_watchlist_to_pin) - 40} more")
+
     result_summary: dict[str, Any] = {
         "dry_run": dry_run,
         "two_way": two_way,
+        "watchlist_enabled": watchlist_enabled,
         "lib_stats": lib_stats,
         "planned_movies_watched": len(plan.movies_to_watch),
         "planned_episodes_watched": plan.total_new_episodes,
         "planned_movie_ratings": len(plan.movies_to_rate),
         "planned_show_ratings": len(plan.shows_to_rate),
+        "planned_watchlist_to_trakt": len(plan.watchlist_movies_to_trakt) + len(plan.watchlist_shows_to_trakt),
         "preserved_manual_ratings": len(plan.preserved_manual_ratings),
         "skipped_not_found_count": plan.skipped_not_found_count,
         "planned_stremio_movies_watched": len(plan.stremio_movies_to_watch),
         "planned_stremio_episodes_watched": plan.total_stremio_new_episodes,
+        "planned_stremio_watchlist_pins": len(plan.stremio_watchlist_to_pin),
     }
 
     if dry_run:
@@ -760,17 +964,44 @@ def _run_sync_locked(
                 if f"rating:{key}" not in rating_nf_set:
                     synced_ratings[key] = change.target_rating
 
+        if plan.watchlist_movies_to_trakt or plan.watchlist_shows_to_trakt:
+            print("  Pushing Stremio Library items to Trakt watchlist...")
+            wl_res = trakt.add_to_watchlist(
+                movies=[p for _, p in plan.watchlist_movies_to_trakt],
+                shows=[p for _, p in plan.watchlist_shows_to_trakt],
+            )
+            result_summary["watchlist_result"] = wl_res
+            print(
+                f"  Trakt watchlist updated: +{wl_res['added_movies']} movies, "
+                f"+{wl_res['added_shows']} shows"
+            )
+            wl_nf = wl_res.get("not_found_keys") or []
+            if wl_nf:
+                expiry = now_ts + NOT_FOUND_TTL_SECONDS
+                for nf_key in wl_nf:
+                    nf_state[nf_key] = expiry
+
         if two_way and plan.has_stremio_changes:
-            print("  Pushing Trakt watch history to Stremio...")
-            changes_to_put = [c.library_item for c in plan.stremio_movies_to_watch] + [
-                c.library_item for c in plan.stremio_shows_to_watch
-            ]
-            written = put_library_items(auth_key, changes_to_put)
+            print("  Pushing updates to Stremio...")
+            # Deduplicate by _id so watchlist pin updates layer cleanly on top of watched updates
+            merged_by_id: dict[str, dict[str, Any]] = {}
+            for mc in plan.stremio_movies_to_watch:
+                merged_by_id[mc.stremio_id] = mc.library_item
+            for sc in plan.stremio_shows_to_watch:
+                merged_by_id[sc.stremio_id] = sc.library_item
+            for wc in plan.stremio_watchlist_to_pin:
+                merged_by_id[wc.stremio_id] = wc.library_item
+            written = put_library_items(auth_key, list(merged_by_id.values()))
             result_summary["stremio_written_items"] = written
+            wl_msg = (
+                f", +{len(plan.stremio_watchlist_to_pin)} watchlist pins"
+                if plan.stremio_watchlist_to_pin
+                else ""
+            )
             print(
                 f"  Stremio library updated: +{len(plan.stremio_movies_to_watch)} movies, "
                 f"+{plan.total_stremio_new_episodes} episodes across "
-                f"{len(plan.stremio_shows_to_watch)} shows"
+                f"{len(plan.stremio_shows_to_watch)} shows{wl_msg}"
             )
 
     state["not_found"] = nf_state

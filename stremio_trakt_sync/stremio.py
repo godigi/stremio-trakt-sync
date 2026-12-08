@@ -457,6 +457,86 @@ def build_watched_series_library_item(
     return new_item, newly_added_pairs
 
 
+@dataclass
+class LibraryWatchlistItem:
+    media_type: str  # "movie" or "show"
+    media_id: MediaId
+    title: str
+
+
+def extract_library_watchlist(
+    library_items: list[dict[str, Any]],
+) -> list[LibraryWatchlistItem]:
+    """Extract movies/shows explicitly pinned in Stremio's Library (removed=False, temp=False)."""
+    items: dict[tuple[str, str], LibraryWatchlistItem] = {}
+    for item in library_items:
+        if not isinstance(item, dict):
+            continue
+        if item.get("removed") or item.get("temp"):
+            continue
+        itype = item.get("type")
+        if itype not in ("movie", "series"):
+            continue
+        raw_id = item.get("_id")
+        media_id = parse_media_id(raw_id)
+        if not media_id:
+            continue
+        media_type = "movie" if itype == "movie" else "show"
+        title = item.get("name") or raw_id or "Unknown"
+        items[(media_type, media_id.key())] = LibraryWatchlistItem(
+            media_type=media_type,
+            media_id=media_id,
+            title=title,
+        )
+    return list(items.values())
+
+
+def build_library_watchlist_item(
+    existing_item: dict[str, Any] | None,
+    raw_id: str,
+    item_type: str,  # "movie" or "series"
+    title: str,
+    now_iso: str | None = None,
+) -> dict[str, Any]:
+    """Pin an item into Stremio's visible Library (removed=False, temp=False)."""
+    now = now_iso or _utc_now_iso()
+    if existing_item is not None:
+        item = copy.deepcopy(existing_item)
+        item["removed"] = False
+        item["temp"] = False
+        item["_mtime"] = now
+        return item
+
+    return {
+        "_id": raw_id,
+        "removed": False,
+        "temp": False,
+        "_ctime": now,
+        "_mtime": now,
+        "state": {
+            "lastWatched": now,
+            "timeWatched": 0,
+            "timeOffset": 0,
+            "overallTimeWatched": 0,
+            "timesWatched": 0,
+            "flaggedWatched": 0,
+            "duration": 0,
+            "video_id": "",
+            "watched": "",
+            "noNotif": False,
+            "season": 0,
+            "episode": 0,
+        },
+        "name": title or raw_id,
+        "type": item_type,
+        "poster": _poster_url_for_id(raw_id),
+        "posterShape": "poster",
+        "background": "",
+        "logo": "",
+        "year": "",
+    }
+
+
 def extract_watched_from_library(
     library_items: list[dict[str, Any]],
     series_meta_fetcher=fetch_series_meta,

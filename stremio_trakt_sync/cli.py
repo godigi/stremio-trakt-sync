@@ -31,17 +31,44 @@ from .sync import build_trakt_client, run_sync
 from .trakt import TraktClient, TraktError
 
 
+def _prompt_rating(label: str, default: int) -> int:
+    while True:
+        raw = input(f"  {label} [1-10] (default {default}): ").strip()
+        if not raw:
+            return default
+        if raw.isdigit() and 1 <= int(raw) <= 10:
+            return int(raw)
+        print("    Please enter a whole number from 1 to 10.")
+
+
+def _validate_rating(val: int, name: str) -> int:
+    if not (1 <= val <= 10):
+        raise RuntimeError(f"{name} must be between 1 and 10 (got {val}).")
+    return val
+
+
 def cmd_setup(args: argparse.Namespace) -> int:
     config = load_config()
-    config.setdefault("preferences", {})
-    config["preferences"].setdefault("liked_rating", DEFAULT_LIKED_RATING)
-    config["preferences"].setdefault("loved_rating", DEFAULT_LOVED_RATING)
+    prefs = config.setdefault("preferences", {})
+    prefs.setdefault("liked_rating", DEFAULT_LIKED_RATING)
+    prefs.setdefault("loved_rating", DEFAULT_LOVED_RATING)
+    prefs.setdefault("sync_watchlist", False)
 
     print("=== Stremio -> Trakt Sync Setup ===\n")
 
+    run_stremio = not args.trakt_only and not args.preferences_only
+    run_trakt = not args.stremio_only and not args.preferences_only
+    run_prefs = (
+        args.preferences_only
+        or (not args.stremio_only and not args.trakt_only)
+        or args.liked_rating is not None
+        or args.loved_rating is not None
+        or args.sync_watchlist is not None
+    )
+
     # --- Step 1: Stremio ---
-    if not args.trakt_only:
-        print("Step 1/2: Stremio Authentication")
+    if run_stremio:
+        print("Step 1/3: Stremio Authentication")
         stremio_auth_key = args.stremio_auth_key
         stremio_email = None
 
@@ -71,8 +98,8 @@ def cmd_setup(args: argparse.Namespace) -> int:
         print(f"  Connected to Stremio account: {stremio_email}\n")
 
     # --- Step 2: Trakt ---
-    if not args.stremio_only:
-        print("Step 2/2: Trakt Authentication")
+    if run_trakt:
+        print("Step 2/3: Trakt Authentication")
         existing_trakt = config.get("trakt") or {}
         client_id = args.trakt_client_id or existing_trakt.get("client_id")
         client_secret = args.trakt_client_secret or existing_trakt.get("client_secret")
@@ -115,6 +142,51 @@ def cmd_setup(args: argparse.Namespace) -> int:
         save_config(config)
         print(f"  Connected to Trakt account: @{username}\n")
 
+    # --- Step 3: Preferences ---
+    if run_prefs:
+        print("Step 3/3: Sync Preferences")
+        has_cli_prefs = (
+            args.liked_rating is not None
+            or args.loved_rating is not None
+            or args.sync_watchlist is not None
+        )
+        if args.liked_rating is not None:
+            prefs["liked_rating"] = _validate_rating(args.liked_rating, "--liked-rating")
+        elif not has_cli_prefs:
+            prefs["liked_rating"] = _prompt_rating(
+                "Trakt rating for Stremio Liked (thumbs up)",
+                int(prefs.get("liked_rating", DEFAULT_LIKED_RATING)),
+            )
+
+        if args.loved_rating is not None:
+            prefs["loved_rating"] = _validate_rating(args.loved_rating, "--loved-rating")
+        elif not has_cli_prefs:
+            prefs["loved_rating"] = _prompt_rating(
+                "Trakt rating for Stremio Loved (heart)",
+                int(prefs.get("loved_rating", DEFAULT_LOVED_RATING)),
+            )
+
+        if args.sync_watchlist is not None:
+            prefs["sync_watchlist"] = bool(args.sync_watchlist)
+        elif not has_cli_prefs:
+            cur_wl = bool(prefs.get("sync_watchlist", False))
+            prompt_hint = "Y/n" if cur_wl else "y/N"
+            ans = input(
+                f"  Sync Trakt Watchlist <-> Stremio Library tab? [{prompt_hint}]: "
+            ).strip().lower()
+            if ans in ("y", "yes"):
+                prefs["sync_watchlist"] = True
+            elif ans in ("n", "no"):
+                prefs["sync_watchlist"] = False
+
+        config["preferences"] = prefs
+        save_config(config)
+        wl_str = "enabled" if prefs.get("sync_watchlist") else "disabled"
+        print(
+            f"  Preferences saved: Liked={prefs['liked_rating']}/10, "
+            f"Loved={prefs['loved_rating']}/10, Watchlist sync={wl_str}\n"
+        )
+
     print(f"Credentials saved securely (mode 0600) to: {CONFIG_PATH}")
     print("Next step: run `stremio-trakt-sync sync --dry-run` to preview what will sync.")
     return 0
@@ -128,6 +200,8 @@ def cmd_sync(args: argparse.Namespace) -> int:
         use_cache=not args.no_cache,
         retry_not_found=args.retry_not_found,
         allow_empty=args.allow_empty,
+        sync_watchlist=args.sync_watchlist,
+        wait_network=args.wait_for_network,
         verbose=args.verbose,
     )
     return 0
@@ -241,6 +315,8 @@ def cmd_status(_args: argparse.Namespace) -> int:
         f"Ratings map: Liked = {prefs.get('liked_rating', DEFAULT_LIKED_RATING)}/10, "
         f"Loved = {prefs.get('loved_rating', DEFAULT_LOVED_RATING)}/10"
     )
+    wl_status = "enabled" if prefs.get("sync_watchlist") else "disabled (opt-in)"
+    print(f"Watchlist:   {wl_status}")
     print(f"Last sync:   {state.get('last_sync_utc') or 'never'}")
     failures = int(state.get("consecutive_failures") or 0)
     if failures > 0:
@@ -285,26 +361,51 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_setup = sub.add_parser("setup", help="Authenticate Stremio and Trakt accounts")
+    p_setup = sub.add_parser("setup", help="Authenticate Stremio/Trakt and configure sync preferences")
     p_setup.add_argument("--stremio-only", action="store_true", help="Only configure Stremio")
     p_setup.add_argument("--trakt-only", action="store_true", help="Only configure Trakt")
+    p_setup.add_argument(
+        "--preferences-only",
+        action="store_true",
+        help="Only configure ratings and watchlist preferences without re-authenticating",
+    )
     p_setup.add_argument("--stremio-auth-key", help="Provide Stremio authKey non-interactively")
     p_setup.add_argument("--trakt-client-id", help="Provide Trakt Client ID")
     p_setup.add_argument("--trakt-client-secret", help="Provide Trakt Client Secret")
     p_setup.add_argument("--reconfigure-trakt-app", action="store_true", help="Re-enter Trakt Client ID/Secret")
+    p_setup.add_argument("--liked-rating", type=int, help="Trakt rating (1-10) for Stremio Liked items")
+    p_setup.add_argument("--loved-rating", type=int, help="Trakt rating (1-10) for Stremio Loved items")
+    p_setup.add_argument(
+        "--sync-watchlist",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable 2-way Trakt Watchlist <-> Stremio Library sync",
+    )
     p_setup.set_defaults(func=cmd_setup)
 
-    p_sync = sub.add_parser("sync", help="Sync watched history (2-way) and Liked/Loved ratings to Trakt")
+    p_sync = sub.add_parser("sync", help="Sync watched history (2-way), Liked/Loved ratings, and optional watchlist")
     p_sync.add_argument("--dry-run", action="store_true", help="Preview changes without modifying Trakt or Stremio")
     p_sync.add_argument(
         "--one-way",
         action="store_true",
-        help="Only sync Stremio -> Trakt (skip Trakt -> Stremio watched history sync)",
+        help="Only sync Stremio -> Trakt (skip Trakt -> Stremio watched/watchlist sync)",
     )
     p_sync.add_argument(
         "--force-ratings",
         action="store_true",
         help="Overwrite existing manual Trakt ratings with Stremio Liked/Loved ratings",
+    )
+    p_sync.add_argument(
+        "--sync-watchlist",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override config to enable/disable Trakt Watchlist <-> Stremio Library sync for this run",
+    )
+    p_sync.add_argument(
+        "--wait-for-network",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Wait up to 30s for network readiness before syncing (auto-enabled for background/launchd runs)",
     )
     p_sync.add_argument(
         "--no-cache",

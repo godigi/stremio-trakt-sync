@@ -6,6 +6,7 @@ import base64
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from stremio_trakt_sync.bitfield import (
     BitField8,
@@ -13,6 +14,7 @@ from stremio_trakt_sync.bitfield import (
     encode_watched_video_ids,
     sort_series_videos,
 )
+from stremio_trakt_sync.cli import build_parser
 from stremio_trakt_sync.config import SyncLockedError, load_state, sync_lock
 from stremio_trakt_sync.launchd import _build_plist, trim_log_file
 from stremio_trakt_sync.stremio import (
@@ -28,8 +30,16 @@ from stremio_trakt_sync.sync import (
     check_empty_anomaly,
     compute_sync_plan,
     populate_trakt_to_stremio_plan,
+    populate_watchlist_plan,
+    wait_for_network,
 )
-from stremio_trakt_sync.trakt import TraktClient, TraktError, TraktWatchedMovie, TraktWatchedShow
+from stremio_trakt_sync.trakt import (
+    TraktClient,
+    TraktError,
+    TraktWatchedMovie,
+    TraktWatchedShow,
+    TraktWatchlistItem,
+)
 
 
 class TestBitfield(unittest.TestCase):
@@ -367,6 +377,80 @@ class TestReliabilityHelpers(unittest.TestCase):
     def test_launchd_plist_uses_env_python_for_source_checkout(self) -> None:
         plist = _build_plist(4, 0)
         self.assertEqual(plist["ProgramArguments"][:2], ["/usr/bin/env", "python3"])
+
+    def test_watchlist_sync_additive_and_skips_watched_on_trakt(self) -> None:
+        library_items = [
+            {
+                "_id": "tt100",
+                "type": "movie",
+                "name": "Pinned Unwatched",
+                "removed": False,
+                "temp": False,
+                "state": {"timesWatched": 0},
+            },
+            {
+                "_id": "tt101",
+                "type": "movie",
+                "name": "Pinned Already Watched On Trakt",
+                "removed": False,
+                "temp": False,
+                "state": {"timesWatched": 1},
+            },
+            {
+                "_id": "tt200",
+                "type": "movie",
+                "name": "Previously Removed",
+                "removed": True,
+                "temp": True,
+                "state": {"timesWatched": 0},
+            },
+        ]
+        plan = SyncPlan()
+        populate_watchlist_plan(
+            plan=plan,
+            library_items=library_items,
+            trakt_watchlist_movie_keys=set(),
+            trakt_watchlist_show_keys=set(),
+            trakt_watchlist_items=[
+                TraktWatchlistItem("movie", "tt200", None, "Previously Removed"),
+                TraktWatchlistItem("show", "tt300", None, "New Trakt Show"),
+            ],
+            trakt_watched_movies={"imdb:tt101"},
+            trakt_watched_shows={},
+            two_way=True,
+        )
+        # Only tt100 should go to Trakt Watchlist (tt101 is already watched on Trakt)
+        self.assertEqual([i.media_id.value for i, _ in plan.watchlist_movies_to_trakt], ["tt100"])
+        self.assertEqual(plan.watchlist_shows_to_trakt, [])
+        # Both tt200 (un-removed) and tt300 (new) should be pinned in Stremio Library
+        pin_by_id = {c.stremio_id: c.library_item for c in plan.stremio_watchlist_to_pin}
+        self.assertEqual(set(pin_by_id.keys()), {"tt200", "tt300"})
+        self.assertFalse(pin_by_id["tt200"]["removed"])
+        self.assertFalse(pin_by_id["tt200"]["temp"])
+        self.assertFalse(pin_by_id["tt300"]["removed"])
+        self.assertEqual(pin_by_id["tt300"]["type"], "series")
+
+    def test_wait_for_network_succeeds_and_times_out_cleanly(self) -> None:
+        with mock.patch("socket.create_connection") as fake_conn:
+            fake_conn.return_value.__enter__.return_value = None
+            self.assertTrue(wait_for_network(timeout_seconds=1, hosts=("api.trakt.tv",)))
+        with mock.patch("socket.create_connection", side_effect=OSError("offline")):
+            self.assertFalse(wait_for_network(timeout_seconds=0, hosts=("api.trakt.tv",), poll_interval=0.01))
+
+    def test_cli_parses_setup_preferences_and_watchlist_flags(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(
+            ["setup", "--preferences-only", "--liked-rating", "7", "--loved-rating", "9", "--sync-watchlist"]
+        )
+        self.assertTrue(args.preferences_only)
+        self.assertEqual(args.liked_rating, 7)
+        self.assertEqual(args.loved_rating, 9)
+        self.assertTrue(args.sync_watchlist)
+
+        sync_args = parser.parse_args(["sync", "--sync-watchlist", "--no-wait-for-network", "--dry-run"])
+        self.assertTrue(sync_args.sync_watchlist)
+        self.assertFalse(sync_args.wait_for_network)
+        self.assertTrue(sync_args.dry_run)
 
 
 if __name__ == "__main__":

@@ -85,6 +85,29 @@ class TraktWatchedShow:
         return None
 
 
+@dataclass
+class TraktWatchlistItem:
+    media_type: str  # "movie" or "show"
+    imdb_id: str | None
+    tmdb_id: int | None
+    title: str
+
+    def keys(self) -> list[str]:
+        out: list[str] = []
+        if self.imdb_id:
+            out.append(f"imdb:{self.imdb_id}")
+        if self.tmdb_id is not None:
+            out.append(f"tmdb:{self.tmdb_id}")
+        return out
+
+    def stremio_id(self) -> str | None:
+        if self.imdb_id:
+            return self.imdb_id
+        if self.tmdb_id is not None:
+            return f"tmdb:{self.tmdb_id}"
+        return None
+
+
 class TraktClient:
     def __init__(
         self,
@@ -561,6 +584,96 @@ class TraktClient:
                 show_ratings[f"tmdb:{tmdb_id}"] = rating
 
         return movie_ratings, show_ratings
+
+    def get_watchlist(self) -> tuple[set[str], set[str], list[TraktWatchlistItem]]:
+        """Return (movie_keys, show_keys, list[TraktWatchlistItem]) from Trakt watchlist."""
+        movie_keys: set[str] = set()
+        show_keys: set[str] = set()
+        items: list[TraktWatchlistItem] = []
+
+        for media_type, endpoint, key_set in (
+            ("movie", "/sync/watchlist/movies", movie_keys),
+            ("show", "/sync/watchlist/shows", show_keys),
+        ):
+            for entry in self.request_paginated(endpoint):
+                if not isinstance(entry, dict):
+                    continue
+                obj = entry.get(media_type) or {}
+                if not isinstance(obj, dict):
+                    continue
+                ids = obj.get("ids") or {}
+                if not isinstance(ids, dict):
+                    continue
+                imdb_id = ids.get("imdb") if isinstance(ids.get("imdb"), str) and ids.get("imdb") else None
+                tmdb_id = _safe_int(ids.get("tmdb"))
+                if not imdb_id and tmdb_id is None:
+                    continue
+                if imdb_id:
+                    key_set.add(f"imdb:{imdb_id}")
+                if tmdb_id is not None:
+                    key_set.add(f"tmdb:{tmdb_id}")
+                items.append(
+                    TraktWatchlistItem(
+                        media_type=media_type,
+                        imdb_id=imdb_id,
+                        tmdb_id=tmdb_id,
+                        title=obj.get("title") or imdb_id or f"tmdb:{tmdb_id}",
+                    )
+                )
+
+        return movie_keys, show_keys, items
+
+    def add_to_watchlist(
+        self,
+        movies: list[dict[str, Any]],
+        shows: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Batch-add movies and shows to Trakt watchlist."""
+        totals: dict[str, Any] = {
+            "added_movies": 0,
+            "added_shows": 0,
+            "not_found_movies": 0,
+            "not_found_shows": 0,
+            "not_found_keys": [],
+        }
+
+        def _extract_id_keys(ids: dict[str, Any]) -> list[str]:
+            out: list[str] = []
+            if ids.get("imdb"):
+                out.append(f"imdb:{ids['imdb']}")
+            if ids.get("tmdb") is not None:
+                out.append(f"tmdb:{ids['tmdb']}")
+            return out
+
+        for i in range(0, len(movies), 100):
+            chunk = movies[i : i + 100]
+            resp = self.request("POST", "/sync/watchlist", payload={"movies": chunk}) or {}
+            added = resp.get("added") or {}
+            not_found = resp.get("not_found") or {}
+            nf_movies = not_found.get("movies") or []
+            totals["added_movies"] += int(added.get("movies") or 0)
+            totals["not_found_movies"] += len(nf_movies)
+            for item in nf_movies:
+                for k in _extract_id_keys(item.get("ids") or {}):
+                    totals["not_found_keys"].append(f"watchlist:movie:{k}")
+            if i + 100 < len(movies):
+                time.sleep(1.0)
+
+        for i in range(0, len(shows), 100):
+            chunk = shows[i : i + 100]
+            resp = self.request("POST", "/sync/watchlist", payload={"shows": chunk}) or {}
+            added = resp.get("added") or {}
+            not_found = resp.get("not_found") or {}
+            nf_shows = not_found.get("shows") or []
+            totals["added_shows"] += int(added.get("shows") or 0)
+            totals["not_found_shows"] += len(nf_shows)
+            for item in nf_shows:
+                for k in _extract_id_keys(item.get("ids") or {}):
+                    totals["not_found_keys"].append(f"watchlist:show:{k}")
+            if i + 100 < len(shows):
+                time.sleep(1.0)
+
+        return totals
 
     def add_to_history(
         self,
